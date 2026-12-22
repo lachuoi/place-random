@@ -23,11 +23,14 @@ interface place {
         failed(string),
     }
 
-    /// Pick a random place weighted by population.
+    /// Pick a random place: choose a country uniformly, then pick a place
+    /// within it weighted by population.
     get-random-place: async func() -> result<place, error>;
 
     /// Pick a random place using country weight factors from a JSON object
-    /// such as `{"DE": 3, "CN": 0}`. A factor of 0 excludes the country.
+    /// such as `{"DE": 3, "CN": 0}`. A country is chosen first by its
+    /// factor (unlisted countries use 1; 0 excludes the country), then a
+    /// place within it is picked weighted by population.
     get-random-place-with-weights: async func(country-weights-json: string)
         -> result<place, error>;
 }

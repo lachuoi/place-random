@@ -6,12 +6,13 @@ use std::sync::OnceLock;
 use anyhow::{bail, Context, Result};
 use rand::distr::weighted::WeightedIndex;
 use rand::distr::Distribution;
+use rand::Rng;
 use serde_json::{json, Value};
 
 const CITIES_ZLIB: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/cities1000.tsv.zlib"));
 
-static PLACES: OnceLock<Vec<Place>> = OnceLock::new();
+static PLACES: OnceLock<PlaceStore> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Place {
@@ -30,6 +31,23 @@ struct Place {
 }
 
 type CountryWeights = HashMap<String, f64>;
+
+struct CountryPlaces {
+    code: &'static str,
+    place_indices: Vec<usize>,
+}
+
+struct PlaceStore {
+    places: Vec<Place>,
+    countries: Vec<CountryPlaces>,
+}
+
+impl PlaceStore {
+    fn new(places: Vec<Place>) -> Self {
+        let countries = group_countries(&places);
+        Self { places, countries }
+    }
+}
 
 fn parse_places(data: &'static [u8]) -> Result<Vec<Place>> {
     let text = std::str::from_utf8(data)
@@ -92,9 +110,25 @@ fn optional(value: &'static str) -> Option<&'static str> {
     }
 }
 
-fn places() -> Result<&'static [Place]> {
-    if let Some(places) = PLACES.get() {
-        return Ok(places);
+fn group_countries(places: &[Place]) -> Vec<CountryPlaces> {
+    let mut grouped: HashMap<&'static str, Vec<usize>> = HashMap::new();
+    for (index, place) in places.iter().enumerate() {
+        grouped.entry(place.country_code).or_default().push(index);
+    }
+    let mut countries: Vec<CountryPlaces> = grouped
+        .into_iter()
+        .map(|(code, place_indices)| CountryPlaces {
+            code,
+            place_indices,
+        })
+        .collect();
+    countries.sort_by_key(|country| country.code);
+    countries
+}
+
+fn place_store() -> Result<&'static PlaceStore> {
+    if let Some(store) = PLACES.get() {
+        return Ok(store);
     }
     let decompressed = miniz_oxide::inflate::decompress_to_vec_zlib(
         CITIES_ZLIB,
@@ -109,11 +143,8 @@ fn places() -> Result<&'static [Place]> {
     if parsed.is_empty() {
         bail!("cities1000.txt contains no places");
     }
-    let _ = PLACES.set(parsed);
-    PLACES
-        .get()
-        .map(Vec::as_slice)
-        .context("place cache is unavailable")
+    let _ = PLACES.set(PlaceStore::new(parsed));
+    PLACES.get().context("place cache is unavailable")
 }
 
 fn parse_country_weights(raw: &str) -> Result<CountryWeights> {
@@ -183,50 +214,91 @@ fn validate_factor(code: &str, factor: f64) -> Result<()> {
     Ok(())
 }
 
-fn place_weight(
-    place: &Place,
-    country_weights: &CountryWeights,
-    uniform: bool,
-) -> f64 {
-    let factor = country_weights
-        .get(place.country_code)
-        .copied()
-        .unwrap_or(1.0);
-    if factor == 0.0 {
-        return 0.0;
-    }
-    let base = if uniform {
+fn country_weight(code: &str, country_weights: &CountryWeights) -> f64 {
+    country_weights.get(code).copied().unwrap_or(1.0)
+}
+
+fn place_weight(place: &Place, uniform: bool) -> f64 {
+    if uniform {
         1.0
     } else {
         place.population.max(1) as f64
-    };
-    base * factor
+    }
 }
 
-fn sample_place<'a>(
-    places: &'a [Place],
+fn sample_country<'a, R: Rng + ?Sized>(
+    countries: &'a [CountryPlaces],
     country_weights: &CountryWeights,
-    uniform: bool,
-) -> Result<&'a Place> {
-    let weights: Vec<f64> = places
+    rng: &mut R,
+) -> Result<&'a CountryPlaces> {
+    let weights: Vec<f64> = countries
         .iter()
-        .map(|place| place_weight(place, country_weights, uniform))
+        .map(|country| country_weight(country.code, country_weights))
         .collect();
     let distribution = WeightedIndex::new(weights).context(
-        "failed to build weighted distribution (are all weights zero?)",
+        "failed to build weighted country distribution (are all country weights zero?)",
     )?;
-    let mut rng = rand::rng();
-    let index = distribution.sample(&mut rng);
-    places
+    let index = distribution.sample(rng);
+    countries
         .get(index)
-        .context("weighted distribution returned an invalid index")
+        .context("weighted country distribution returned an invalid index")
+}
+
+fn sample_place_in_country<'a, R: Rng + ?Sized>(
+    places: &'a [Place],
+    country: &CountryPlaces,
+    uniform: bool,
+    rng: &mut R,
+) -> Result<&'a Place> {
+    let weights: Vec<f64> = country
+        .place_indices
+        .iter()
+        .map(|&index| {
+            places
+                .get(index)
+                .map(|place| place_weight(place, uniform))
+                .with_context(|| {
+                    format!("place index {index} is out of bounds")
+                })
+        })
+        .collect::<Result<_>>()?;
+    let distribution = WeightedIndex::new(weights)
+        .context("failed to build weighted place distribution")?;
+    let index = distribution.sample(rng);
+    let place_index = *country
+        .place_indices
+        .get(index)
+        .context("weighted place distribution returned an invalid index")?;
+    places
+        .get(place_index)
+        .context("place index is out of bounds")
+}
+
+fn sample_place_with_rng<'a, R: Rng + ?Sized>(
+    places: &'a [Place],
+    countries: &[CountryPlaces],
+    country_weights: &CountryWeights,
+    uniform: bool,
+    rng: &mut R,
+) -> Result<&'a Place> {
+    let country = sample_country(countries, country_weights, rng)?;
+    sample_place_in_country(places, country, uniform, rng)
 }
 
 fn random_place(
     country_weights: &CountryWeights,
     uniform: bool,
 ) -> Result<Place> {
-    sample_place(places()?, country_weights, uniform).copied()
+    let store = place_store()?;
+    let mut rng = rand::rng();
+    sample_place_with_rng(
+        &store.places,
+        &store.countries,
+        country_weights,
+        uniform,
+        &mut rng,
+    )
+    .copied()
 }
 
 fn summary(place: &Place) -> String {
@@ -452,17 +524,19 @@ USAGE:
 
 OPTIONS:
     --country-weights <JSON>   Country weight factors as JSON,
-                               e.g. '{"DE": 3, "CN": 0}'. Unlisted
-                               countries use 1; 0 excludes the country.
+                               e.g. '{"DE": 3, "CN": 0}'. A country is
+                               picked first by this factor; unlisted
+                               countries use 1, and 0 excludes it.
     --weights <JSON>           Alias for --country-weights.
-    --uniform                  Weight all places equally instead of by
-                               population.
+    --uniform                  Weight places within the selected country
+                               equally instead of by population.
     --json                     Print the place as pretty-printed JSON.
     -h, --help                 Show this help.
     -V, --version              Show the version.
 
-By default each place is weighted by its population (minimum 1) multiplied
-by its country factor.
+A country is selected first using its country weight factor, then a place
+within that country is selected weighted by population (minimum 1), or
+equally with --uniform.
 
 A country weights object may also be passed as a positional argument:
     place-random '{"DE": 3, "CN": 0}'
@@ -472,6 +546,8 @@ A country weights object may also be passed as a positional argument:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
 
     fn sample_row(
         geoname_id: &str,
@@ -576,7 +652,8 @@ mod tests {
 
     #[test]
     fn embeds_cities1000() {
-        let places = places().unwrap();
+        let store = place_store().unwrap();
+        let places = &store.places;
         assert_eq!(places.len(), 172_462);
         let seoul = places
             .iter()
@@ -609,16 +686,115 @@ mod tests {
     }
 
     #[test]
-    fn applies_country_weight_factors() {
+    fn country_weights_apply_to_country_selection_only() {
         let weights = parse_country_weights(r#"{"DE": 3, "CN": 0}"#).unwrap();
         let germany = test_place(1, "Berlin", "DE", 1000);
-        let china = test_place(2, "Beijing", "CN", 1000);
-        let france = test_place(3, "Paris", "FR", 1000);
 
-        assert_eq!(place_weight(&germany, &weights, false), 3000.0);
-        assert_eq!(place_weight(&china, &weights, false), 0.0);
-        assert_eq!(place_weight(&france, &weights, false), 1000.0);
-        assert_eq!(place_weight(&germany, &weights, true), 3.0);
+        assert_eq!(country_weight("DE", &weights), 3.0);
+        assert_eq!(country_weight("CN", &weights), 0.0);
+        assert_eq!(country_weight("FR", &weights), 1.0);
+        assert_eq!(place_weight(&germany, false), 1000.0);
+        assert_eq!(place_weight(&germany, true), 1.0);
+    }
+
+    #[test]
+    fn selects_country_before_city() {
+        let places = vec![
+            test_place(1, "Megacity", "AA", 1_000_000),
+            test_place(2, "Tinyville", "BB", 1),
+        ];
+        let countries = group_countries(&places);
+        let weights = CountryWeights::new();
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut country_a = 0;
+        for _ in 0..10_000 {
+            let picked = sample_place_with_rng(
+                &places, &countries, &weights, false, &mut rng,
+            )
+            .unwrap();
+            if picked.country_code == "AA" {
+                country_a += 1;
+            }
+        }
+        assert!(
+            (4_500..=5_500).contains(&country_a),
+            "countries were not selected with equal weight: AA={country_a}"
+        );
+    }
+
+    #[test]
+    fn country_weight_factors_control_country_probability() {
+        let places =
+            vec![test_place(1, "A", "AA", 100), test_place(2, "B", "BB", 100)];
+        let countries = group_countries(&places);
+        let weights = parse_country_weights(r#"{"AA": 3}"#).unwrap();
+        let mut rng = StdRng::seed_from_u64(17);
+        let mut country_a = 0;
+        for _ in 0..10_000 {
+            let picked = sample_place_with_rng(
+                &places, &countries, &weights, false, &mut rng,
+            )
+            .unwrap();
+            if picked.country_code == "AA" {
+                country_a += 1;
+            }
+        }
+        assert!(
+            (7_200..=7_800).contains(&country_a),
+            "AA should be picked about 75% of the time: {country_a}"
+        );
+    }
+
+    #[test]
+    fn cities_are_weighted_within_selected_country() {
+        let places = vec![
+            test_place(1, "Big", "AA", 900),
+            test_place(2, "Small", "AA", 100),
+            test_place(3, "Other", "BB", 100_000),
+        ];
+        let countries = group_countries(&places);
+        let weights = parse_country_weights(r#"{"BB": 0}"#).unwrap();
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut big = 0;
+        for _ in 0..10_000 {
+            let picked = sample_place_with_rng(
+                &places, &countries, &weights, false, &mut rng,
+            )
+            .unwrap();
+            assert_eq!(picked.country_code, "AA");
+            if picked.geoname_id == 1 {
+                big += 1;
+            }
+        }
+        assert!(
+            (8_700..=9_300).contains(&big),
+            "big city should dominate within AA: {big}"
+        );
+    }
+
+    #[test]
+    fn uniform_weights_places_equally_within_country() {
+        let places = vec![
+            test_place(1, "Big", "AA", 900),
+            test_place(2, "Small", "AA", 100),
+        ];
+        let countries = group_countries(&places);
+        let weights = CountryWeights::new();
+        let mut rng = StdRng::seed_from_u64(13);
+        let mut big = 0;
+        for _ in 0..10_000 {
+            let picked = sample_place_with_rng(
+                &places, &countries, &weights, true, &mut rng,
+            )
+            .unwrap();
+            if picked.geoname_id == 1 {
+                big += 1;
+            }
+        }
+        assert!(
+            (4_500..=5_500).contains(&big),
+            "places should be uniform within the country: {big}"
+        );
     }
 
     #[test]
@@ -628,15 +804,23 @@ mod tests {
             test_place(2, "Beijing", "CN", 100),
             test_place(3, "Paris", "FR", 100),
         ];
+        let countries = group_countries(&places);
         let weights = parse_country_weights(r#"{"DE": 3, "CN": 0}"#).unwrap();
+        let mut rng = StdRng::seed_from_u64(19);
         for _ in 0..100 {
-            let picked = sample_place(&places, &weights, false).unwrap();
+            let picked = sample_place_with_rng(
+                &places, &countries, &weights, false, &mut rng,
+            )
+            .unwrap();
             assert_ne!(picked.country_code, "CN");
         }
 
         let all_zero =
             parse_country_weights(r#"{"DE": 0, "CN": 0, "FR": 0}"#).unwrap();
-        assert!(sample_place(&places, &all_zero, false).is_err());
+        assert!(sample_place_with_rng(
+            &places, &countries, &all_zero, false, &mut rng,
+        )
+        .is_err());
     }
 
     #[test]

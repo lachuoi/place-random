@@ -26,13 +26,15 @@ It does not run an HTTP server and makes no network requests.
 3. On the first call, the component decompresses the table with
    `miniz_oxide`, leaks the buffer for the component lifetime, and parses the
    rows. String fields borrow directly from that buffer.
-4. Each place's base weight is its population, with a minimum of `1`.
-5. A country weight factor multiplies the base weight. Unlisted countries use
-   `1`; a factor of `0` excludes the country completely.
-6. `rand::distr::weighted::WeightedIndex` selects a place. If all weights are
-   zero, the call returns an error.
-7. The parsed places are cached in a `OnceLock` for the lifetime of the
-   component instance.
+4. Places are grouped by country when the table is parsed.
+5. Selection is two-stage: first pick a country using its country weight
+   factor (unlisted countries use `1`; `0` excludes the country), then pick a
+   place within that country weighted by population (minimum `1`), or equally
+   with `--uniform`.
+6. `rand::distr::weighted::WeightedIndex` drives both stages. If all country
+   weights are zero, the call returns an error.
+7. The parsed places and country groups are cached in a `OnceLock` for the
+   lifetime of the component instance.
 8. The CLI and the component export share the same selection logic.
 
 ## CLI
@@ -73,7 +75,7 @@ The CLI options are:
 | :--- | :--- |
 | `--country-weights <JSON>` | Country weight factors as a JSON object, e.g. `'{"DE": 3, "CN": 0}'`. |
 | `--weights <JSON>` | Alias for `--country-weights`. |
-| `--uniform` | Weight every place equally instead of by population. |
+| `--uniform` | Weight places within the selected country equally instead of by population. |
 | `--json` | Print the place as pretty-printed JSON. |
 | `-h`, `--help` | Show help. |
 | `-V`, `--version` | Show the crate version. |
@@ -103,19 +105,21 @@ Selection semantics:
 
 * Keys are normalized to uppercase (`de` becomes `DE`).
 * Unlisted countries default to a factor of `1`.
-* A factor of `0` gives every place in that country zero weight, so it is never
-  selected.
+* A factor of `0` excludes the country completely.
 * Factors must be finite, non-negative numbers.
-* By default, a place's weight is `population.max(1) * country_factor`.
-  With `--uniform`, the base weight is `1`, so the place's weight is just
-  `country_factor`.
-* If every place has zero weight, selection fails with an error.
+* A country is selected first with probability proportional to its factor
+  (unlisted countries use `1`).
+* Within the selected country, places are weighted by `population.max(1)`, or
+  equally with `--uniform`.
+* Without a weights argument, every country has weight `1`, so countries are
+  equally likely before the within-country place selection.
+* If every country has zero weight, selection fails with an error.
 
-For example, `--weights '{"DE": 3, "CN": 0}'` means Chinese places are never
-selected, while German places have three times their normal population weight.
-With `--uniform --weights '{"DE": 3, "CN": 0}'`, each German place has weight
-`3`, each Chinese place has weight `0`, and places in unlisted countries have
-weight `1`.
+For example, `--weights '{"DE": 3, "CN": 0}'` picks Germany three times as
+often as an unlisted country and never picks China, then selects a German
+place by population weight. With `--uniform --weights '{"DE": 3, "CN": 0}'`,
+Germany is still three times as likely as an unlisted country, but German
+places are selected uniformly once Germany is chosen.
 
 ## Reusable component interface
 
@@ -156,9 +160,10 @@ world place-random {
 }
 ```
 
-`get-random-place` uses default population weighting.
-`get-random-place-with-weights` accepts the same country weights JSON string
-as the CLI.
+`get-random-place` selects a country uniformly, then a place within it
+weighted by population. `get-random-place-with-weights` accepts the same
+country weights JSON string as the CLI and uses those factors for the country
+stage.
 
 Another component can import it by adding the WIT file to its `wit/deps/`
 directory and importing:
@@ -381,8 +386,8 @@ file.
   memory.
 * Population is a GeoNames estimate; 11,804 rows have `population = 0`, which
   is preserved but given the minimum base weight of `1`.
-* Selection is population-weighted by default; use `--uniform` for equal
-  per-place weights.
+* Selection is country-first: country factors choose the country, then
+  population weights (or `--uniform`) choose a place within it.
 * `cities1000.txt` has country and administrative codes but no country or
   subdivision names.
 * There is no minimum-population option; all 172,462 rows are candidates.
