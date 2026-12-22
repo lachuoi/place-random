@@ -1,3 +1,5 @@
+set positional-arguments
+
 # Set the default recipe
 default:
     just test
@@ -24,20 +26,10 @@ release:
     git push origin v$this_version
     set -e this_version
 
-wt := "-S p3 -S http -S inherit-network=y -S allow-ip-name-lookup=y -S inherit-env=y"
 wasm := "target/wasm32-wasip3/release/place_random.wasm"
 
 build:
     cargo build --release
 
 run *args: build
-    #!/usr/bin/env sh
-    set -e
-    set -a
-    for f in "{{justfile_directory()}}/../../.env" "{{justfile_directory()}}/.env"; do
-        if [ -f "$f" ]; then
-            . "$f"
-        fi
-    done
-    set +a
-    exec wasmtime run {{wt}} {{wasm}} {{args}}
+    @wasmtime run -S p3 {{wasm}} "$@"

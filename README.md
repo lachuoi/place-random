@@ -3,8 +3,9 @@
 [![Test](https://github.com/lachuoi/place-random/actions/workflows/build.yml/badge.svg)](https://github.com/lachuoi/place-random/actions/workflows/build.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
 
-A WASI Preview 3 component written in Rust that selects a weighted random city
-from the GeoNames `cities15000` dataset.
+A WASI Preview 3 component written in Rust that picks a weighted random place
+from GeoNames' `cities1000.txt` (`ref/cities1000.txt`), prepared and compressed
+at build time.
 
 The same component is both:
 
@@ -14,26 +15,29 @@ The same component is both:
   `lachuoi:place-random/place@0.1.0`, importable by other WASI p3 components
   and composed with `wac plug`.
 
-It does not run an HTTP server.
+It does not run an HTTP server and makes no network requests.
 
 ## How it works
 
-1. A CLI invocation or a call to `get-random-place` reads configuration from
-   WASI environment variables.
-2. On a cache miss, the component fetches the weight file over WASI HTTP and
-   parses it with `serde-hjson`.
-3. It queries the Turso/libSQL database `geoname` through the Turso HTTP
-   `/v2/pipeline` API for rows in `cities15000` with
-   `population >= base_population` (default `49999`).
-4. It builds a list of `(geonameid, weighted_points)` entries and caches it
-   in memory for the current component instance.
-5. It samples an entry with `rand::distr::weighted::WeightedIndex`, then loads
-   the full city row by `geonameid`.
-6. It returns a typed `city` record (CLI or component callers).
+1. At build time, `build.rs` strips unused columns from `ref/cities1000.txt`
+   (including the large `alternatenames` column) and deflates the remaining
+   12-column table to about 4.3 MB.
+2. `include_bytes!` embeds only that compressed table into the component.
+3. On the first call, the component decompresses the table with
+   `miniz_oxide`, leaks the buffer for the component lifetime, and parses the
+   rows. String fields borrow directly from that buffer.
+4. Each place's base weight is its population, with a minimum of `1`.
+5. A country weight factor multiplies the base weight. Unlisted countries use
+   `1`; a factor of `0` excludes the country completely.
+6. `rand::distr::weighted::WeightedIndex` selects a place. If all weights are
+   zero, the call returns an error.
+7. The parsed places are cached in a `OnceLock` for the lifetime of the
+   component instance.
+8. The CLI and the component export share the same selection logic.
 
 ## CLI
 
-Run the component directly with Wasmtime:
+Run the component with Wasmtime:
 
 ```bash
 just run
@@ -42,27 +46,76 @@ just run
 Examples:
 
 ```bash
-just run                 # Seoul (KR) - population 10349312, 37.566, 126.978
-just run --json          # pretty-printed JSON
-just run --help
-just run --version
+just run
+just run --json
+just run --uniform
+just run --weights '{"DE": 3, "CN": 0}'
+just run --country-weights '{"DE": 3, "CN": 0}' --json
+just run --weights='{"DE":3,"CN":0}'
+just run '{"DE": 3, "CN": 0}'
+```
+
+The default human-readable output is:
+
+```text
+name, country_code (population N, latitude, longitude, time_zone)
+```
+
+Example:
+
+```text
+Ivanovo, RU (population 406113, 56.99988, 40.97257, Europe/Moscow)
 ```
 
 The CLI options are:
 
 | Option | Description |
 | :--- | :--- |
-| `--json` | Print the city as pretty-printed JSON. |
+| `--country-weights <JSON>` | Country weight factors as a JSON object, e.g. `'{"DE": 3, "CN": 0}'`. |
+| `--weights <JSON>` | Alias for `--country-weights`. |
+| `--uniform` | Weight every place equally instead of by population. |
+| `--json` | Print the place as pretty-printed JSON. |
 | `-h`, `--help` | Show help. |
 | `-V`, `--version` | Show the crate version. |
+
+The weights argument accepts valid JSON with double-quoted keys. A relaxed
+object such as `{ DE: 3, CN: 0 }` is also accepted as a fallback. The weights
+object may also be given as a bare positional argument.
 
 The manual equivalent of `just run` is:
 
 ```bash
-wasmtime run -S p3 -S http -S inherit-network=y \
-  -S allow-ip-name-lookup=y -S inherit-env=y \
-  target/wasm32-wasip3/release/place_random.wasm
+wasmtime run -S p3 target/wasm32-wasip3/release/place_random.wasm
 ```
+
+No `-S http`, network, or environment flags are needed.
+
+## Country weights
+
+Country weights are a JSON object mapping ISO 3166-1 alpha-2 country codes to
+factors:
+
+```json
+{"DE": 3, "CN": 0}
+```
+
+Selection semantics:
+
+* Keys are normalized to uppercase (`de` becomes `DE`).
+* Unlisted countries default to a factor of `1`.
+* A factor of `0` gives every place in that country zero weight, so it is never
+  selected.
+* Factors must be finite, non-negative numbers.
+* By default, a place's weight is `population.max(1) * country_factor`.
+  With `--uniform`, the base weight is `1`, so the place's weight is just
+  `country_factor`.
+* If every place has zero weight, selection fails with an error.
+
+For example, `--weights '{"DE": 3, "CN": 0}'` means Chinese places are never
+selected, while German places have three times their normal population weight.
+With `--uniform --weights '{"DE": 3, "CN": 0}'`, each German place has weight
+`3`, each Chinese place has weight `0`, and places in unlisted countries have
+weight `1`.
 
 ## Reusable component interface
 
@@ -72,28 +125,40 @@ The WIT interface is defined in `wit/place-random.wit`:
 package lachuoi:place-random@0.1.0;
 
 interface place {
-    record city {
-        geonameid: s64,
-        alternatenames: string,
-        asciiname: string,
-        country: string,
-        elevation: option<s64>,
-        fclass: string,
+    record place {
+        geoname-id: s64,
+        name: string,
+        ascii-name: string,
+        country-code: string,
+        admin1-code: option<string>,
+        admin2-code: option<string>,
+        feature-code: string,
         latitude: f64,
         longitude: f64,
-        moddate: string,
-        name: string,
         population: s64,
-        timezone: string,
+        elevation: option<s32>,
+        time-zone: string,
     }
 
     variant error {
         failed(string),
     }
 
-    get-random-place: async func() -> result<city, error>;
+    get-random-place: async func() -> result<place, error>;
+
+    get-random-place-with-weights: async func(country-weights-json: string)
+        -> result<place, error>;
+}
+
+world place-random {
+    include wasi:cli/command@0.3.0;
+    export place;
 }
 ```
+
+`get-random-place` uses default population weighting.
+`get-random-place-with-weights` accepts the same country weights JSON string
+as the CLI.
 
 Another component can import it by adding the WIT file to its `wit/deps/`
 directory and importing:
@@ -115,93 +180,58 @@ wac plug target/wasm32-wasip3/release/my_app.wasm \
   -o composed.wasm
 ```
 
-The composed component still imports `wasi:http/client@0.3.0` from the host,
-so run it with the same `-S http -S inherit-network=y
--S allow-ip-name-lookup=y -S inherit-env=y` flags.
+The composed component does not need `wasi:http/client@0.3.0`; run it with:
+
+```bash
+wasmtime run -S p3 composed.wasm
+```
 
 ## Response fields
 
-The `city` record maps directly to columns from the `cities15000` table:
+The `place` record maps to columns from `cities1000.txt`:
 
-| Field | Description |
-| :--- | :--- |
-| `geonameid` | GeoNames numeric ID. |
-| `alternatenames` | Comma-separated alternate names. |
-| `asciiname` | ASCII name; also used for city weight matching. |
-| `country` | ISO 3166-1 alpha-2 country code; also used for country weight matching. |
-| `elevation` | Elevation in meters (may be `none`). |
-| `fclass` | GeoNames feature class (`P` for populated place). |
-| `latitude`, `longitude` | Coordinates. |
-| `moddate` | Last modification date from the GeoNames dump. |
-| `name` | Display name. |
-| `population` | Population. |
-| `timezone` | IANA time zone name. |
+| WIT field | GeoNames column | Notes |
+| :--- | :--- | :--- |
+| `geoname-id` | `geonameid` | Numeric GeoNames ID. |
+| `name` | `name` | Display name. |
+| `ascii-name` | `asciiname` | ASCII name. |
+| `country-code` | country code | ISO 3166-1 alpha-2 country code. |
+| `admin1-code` | admin1 code | Optional first-level administrative code. |
+| `admin2-code` | admin2 code | Optional second-level administrative code. |
+| `feature-code` | feature code | e.g. `PPL`, `PPLA`, `PPLC`. |
+| `latitude` | `latitude` | Latitude in decimal degrees. |
+| `longitude` | `longitude` | Longitude in decimal degrees. |
+| `population` | `population` | Population estimate (`0` when unknown). |
+| `elevation` | `elevation` | Optional elevation in meters. |
+| `time-zone` | `timezone` | IANA time zone name. |
 
-`--json` outputs an object with the same field names:
+Not exposed: `alternatenames`, feature class, `cc2`, admin3/admin4 codes,
+`dem`, and modification date.
+
+`--json` outputs an object with snake_case field names:
 
 ```json
 {
-  "alternatenames": "Seoul,Soul,Sŏul,서울",
-  "asciiname": "Seoul",
-  "country": "KR",
-  "elevation": 38,
-  "fclass": "P",
-  "geonameid": 1835848,
+  "admin1_code": "11",
+  "admin2_code": null,
+  "ascii_name": "Seoul",
+  "country_code": "KR",
+  "elevation": null,
+  "feature_code": "PPLC",
+  "geoname_id": 1835848,
   "latitude": 37.566,
   "longitude": 126.9784,
-  "moddate": "2024-08-16",
   "name": "Seoul",
   "population": 10349312,
-  "timezone": "Asia/Seoul"
+  "time_zone": "Asia/Seoul"
 }
 ```
 
 ## Configuration
 
-The component reads configuration from WASI environment variables. When running
-with `wasmtime`, enable `-S inherit-env=y` or pass variables with `--env`.
-
-| Variable | Required | Default | Purpose |
-| :--- | :--- | :--- | :--- |
-| `TURSO_AUTH_TOKEN` | Yes | — | Bearer token for the Turso database. |
-| `TURSO_DATABASE_URL` | No | `https://geoname-seungjin.turso.io` | Turso database URL. `libsql://` is normalized to `https://`, and `/v2/pipeline` is appended if absent. |
-| `WEIGHT_URL` | No | `https://raw.githubusercontent.com/seungjin/lachuoi/refs/heads/main/assets/random-place-wegith.hjson` | HJSON weight file URL. |
-| `WEIGHT_HJSON` | No | — | Inline HJSON weight content; when set, `WEIGHT_URL` is not fetched. |
-
-The weight HJSON shape:
-
-```hjson
-{
-  base_population: 50000
-  country: {
-    "CN": 0
-    "KR": 0.9
-    "IN": 0.15
-  }
-  city: {
-    "Bangkok": 0.8
-    "Jakarta": 0.8
-  }
-}
-```
-
-Selection semantics:
-
-* `base_population` sets the minimum population for candidates. If omitted, it
-  defaults to `49999`.
-* For each candidate row, the `country` object is checked against the row's
-  `country` code. A match appends `population * factor`. If `country` is
-  absent or not an object, the row is appended unweighted.
-* The `city` object is checked independently against the row's `asciiname`.
-  A match appends `population * factor`. If `city` is absent or not an object,
-  the row is appended unweighted.
-* Because both blocks append independently, a city that matches both a country
-  and a city entry is added to the pool twice.
-* A factor of `0` gives the entry zero weight, effectively excluding it.
-
-The weighted candidate list is cached in memory per component instance.
-Changing the weight file does not change cached weights until the process is
-restarted (or a composed host creates a new instance).
+No environment variables are required. The data is embedded at build time and
+the component performs no network access. `.env` is ignored by git, and
+`env.sample` is kept as a placeholder documenting that no variables are needed.
 
 ## Development
 
@@ -215,6 +245,8 @@ restarted (or a composed host creates a new instance).
 
 ### Build
 
+The build requires `ref/cities1000.txt`.
+
 ```bash
 rustup target add wasm32-wasip3
 just build
@@ -226,27 +258,20 @@ The artifact is written to:
 target/wasm32-wasip3/release/place_random.wasm
 ```
 
-`.cargo/config.toml` selects `wasm32-wasip3` as the default target.
+`.cargo/config.toml` selects `wasm32-wasip3` as the default target. The release
+artifact is about 4.7 MB: the 31 MB `cities1000.txt` is stripped to the needed
+columns and compressed before it is embedded.
 
 ### Run
-
-Copy `env.sample` to `.env` (or create `../../.env`) and set at least:
-
-```bash
-cp env.sample .env
-```
-
-Then edit `.env` and set `TURSO_AUTH_TOKEN` to your Turso token.
-
-Then run:
 
 ```bash
 just run
 just run --json
+just run --weights '{"DE": 3, "CN": 0}'
 ```
 
-`just run` loads `.env` / `../../.env`, builds the component, and executes it
-with `wasmtime run`.
+`just run` builds the component and executes it with
+`wasmtime run -S p3`.
 
 ### Test and lint
 
@@ -262,7 +287,7 @@ just lint        # clippy + rustfmt check
 | :--- | :--- |
 | `just` | Default: runs `just test`, then `cargo build --release`. |
 | `just build` | Builds the release WASIp3 component. |
-| `just run [args]` | Loads `.env` / `../../.env`, builds, and runs the CLI with `wasmtime run`. |
+| `just run [args]` | Builds and runs the CLI with `wasmtime run -S p3`. Arguments are passed through unchanged. |
 | `just test` | Runs `just lint` and `just test-unit`. |
 | `just lint` | Runs `cargo clippy --all-features -- -D warnings` and `cargo fmt -- --check`. |
 | `just test-unit` | Runs `cargo test` against the host target. |
@@ -274,55 +299,89 @@ just lint        # clippy + rustfmt check
 * `.github/workflows/release.yml` runs on `v*` tags and publishes
   `target/wasm32-wasip3/release/place_random.wasm` with a SHA-256 checksum.
 
-## Data sources
+## Data source and licensing
 
-### GeoNames data
-
-The database table is expected to be imported from the GeoNames dump:
+`ref/cities1000.txt` is GeoNames' cities dump: populated places with population
+over 1,000 or capitals, from:
 
 <https://download.geonames.org/export/dump/>
 
-The queries use `cities15000` and the columns `geonameid`, `population`,
-`country`, `asciiname`, `alternatenames`, `elevation`, `fclass`, `latitude`,
-`longitude`, `moddate`, `name`, and `timezone`. GeoNames data is published
-under CC BY 4.0.
+GeoNames data is licensed under CC BY 4.0; attribution is required.
 
-### Turso/libSQL database
+The build uses only `ref/cities1000.txt`. GeoLite2 files are ignored.
 
-The component calls the Turso Hrana HTTP endpoint at
-`<TURSO_DATABASE_URL>/v2/pipeline` with `Authorization: Bearer
-<TURSO_AUTH_TOKEN>`. Outbound requests go to `geoname-seungjin.turso.io` and
-the configured weight URL host (`raw.githubusercontent.com` by default).
+### Updating the city data
+
+The source archive URL is:
+
+```text
+https://download.geonames.org/export/dump/cities1000.zip
+```
+
+To update `ref/cities1000.txt`:
+
+```bash
+curl -fL --retry 3 -o ref/cities1000.zip \
+  https://download.geonames.org/export/dump/cities1000.zip
+unzip -o ref/cities1000.zip -d ref
+just build
+```
+
+`unzip` replaces `ref/cities1000.txt` with the latest dump. `build.rs` declares
+`cargo:rerun-if-changed=ref/cities1000.txt`, so Cargo reruns the build script
+and re-generates/recompresses the embedded table automatically.
+
+To verify the update:
+
+```bash
+wc -l ref/cities1000.txt
+just test
+just run
+```
+
+The extracted file must remain in GeoNames' 19-column, tab-separated
+`cities1000.txt` format. To use a different dump instead, download it from
+<https://download.geonames.org/export/dump/>, place the extracted file at
+`ref/cities1000.txt`, or change `CITIES_TSV` in `build.rs` to point at the new
+file.
 
 ## Project layout
 
 | Path | Purpose |
 | :--- | :--- |
-| `src/lib.rs` | Core selection logic, CLI, custom interface export, and tests. |
-| `src/wasi_http.rs` | Outgoing HTTP helper built on `wasi:http/client@0.3.0`. |
-| `src/turso.rs` | Minimal Turso `/v2/pipeline` client and Hrana value parser. |
+| `build.rs` | Strips unused columns from `cities1000.txt` and writes the compressed table embedded by the crate. |
+| `src/lib.rs` | Decompression, TSV parsing, weighting, selection logic, CLI, custom interface export, and tests. |
+| `ref/cities1000.txt` | GeoNames city data source (not embedded raw). |
+| `ref/cities1000.zip` | Downloaded GeoNames archive (not embedded). |
 | `wit/place-random.wit` | Custom `lachuoi:place-random/place@0.1.0` interface and CLI world. |
 | `wit/deps/` | Vendored WASI `0.3.0` WIT definitions. |
 | `Cargo.toml`, `Cargo.lock` | Rust package metadata and pinned dependencies. |
 | `.cargo/config.toml` | Default target (`wasm32-wasip3`) and git-over-CLI fetching. |
 | `justfile` | Build, test, run, and release recipes. |
 | `.github/workflows/` | Build/test and tag-release workflows. |
+| `env.sample` | Placeholder documenting that no environment variables are needed. |
 | `LICENSE` | GNU Affero General Public License v3.0. |
 
 ## Known issues and operational notes
 
-* The default weight URL points to an asset removed from the `lachuoi` checkout
-  (commit `006aa20`). Restore the asset, point `WEIGHT_URL` at a valid file, or
-  supply `WEIGHT_HJSON`.
-* The in-memory cache has no TTL or invalidation path; restart the process to
-  clear it.
-* A city matching both country and city weight maps is inserted twice,
-  preserving the original weighting behavior.
+* Stripping unused columns and compressing keeps the release WASM at about
+  4.7 MB instead of 32 MB. The decompressed table is still about 15 MB in
+  memory.
+* Population is a GeoNames estimate; 11,804 rows have `population = 0`, which
+  is preserved but given the minimum base weight of `1`.
+* Selection is population-weighted by default; use `--uniform` for equal
+  per-place weights.
+* `cities1000.txt` has country and administrative codes but no country or
+  subdivision names.
+* There is no minimum-population option; all 172,462 rows are candidates.
+* The TSV is parsed on the first call for each component instance and cached;
+  restart the process to reparse it.
 * There are no end-to-end tests in the repository; the CLI and composition
-  paths were smoke-tested locally with a mock Turso endpoint.
+  paths should be smoke-tested with Wasmtime after dependency updates.
 * The CI workflows still use older GitHub Actions versions.
 
 ## License
 
 This project is licensed under the GNU Affero General Public License,
-version 3.0. See [LICENSE](LICENSE).
+version 3.0. See [LICENSE](LICENSE). Bundled GeoNames data is subject to
+CC BY 4.0.

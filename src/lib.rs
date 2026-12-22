@@ -1,353 +1,322 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
-mod turso;
-mod wasi_http;
-
-use std::env;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 use rand::distr::weighted::WeightedIndex;
-use rand::prelude::*;
-use serde_json::{json, Map, Value};
+use rand::distr::Distribution;
+use serde_json::{json, Value};
 
-use crate::turso::DbValue;
-use crate::wasi_http::http_request;
+const CITIES_ZLIB: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/cities1000.tsv.zlib"));
 
-const DEFAULT_DATABASE_URL: &str = "https://geoname-seungjin.turso.io";
-const DEFAULT_WEIGHT_URL: &str = "https://raw.githubusercontent.com/seungjin/lachuoi/refs/heads/main/assets/random-place-wegith.hjson";
-const DEFAULT_BASE_POPULATION: i64 = 49999;
+static PLACES: OnceLock<Vec<Place>> = OnceLock::new();
 
-const CITY_SELECT: &str = "SELECT geonameid, alternatenames, asciiname, country, elevation, fclass, latitude, longitude, moddate, name, population, timezone FROM cities15000 WHERE geonameid = ?";
-const CANDIDATE_SELECT: &str =
-    "SELECT geonameid, population, country, asciiname FROM cities15000 WHERE population >= ?";
-
-type CityPoints = Vec<(i64, f64)>;
-type SharedCityPoints = Arc<CityPoints>;
-
-static CITY_POINTS_CACHE: OnceLock<Mutex<Option<SharedCityPoints>>> =
-    OnceLock::new();
-
-#[derive(Debug, Clone, PartialEq)]
-struct City {
-    geonameid: i64,
-    alternatenames: String,
-    asciiname: String,
-    country: String,
-    elevation: Option<i64>,
-    fclass: String,
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Place {
+    geoname_id: i64,
+    name: &'static str,
+    ascii_name: &'static str,
+    country_code: &'static str,
+    admin1_code: Option<&'static str>,
+    admin2_code: Option<&'static str>,
+    feature_code: &'static str,
     latitude: f64,
     longitude: f64,
-    moddate: String,
-    name: String,
     population: i64,
-    timezone: String,
+    elevation: Option<i32>,
+    time_zone: &'static str,
 }
 
-fn city_json(city: &City) -> Value {
-    json!({
-        "geonameid": city.geonameid,
-        "alternatenames": &city.alternatenames,
-        "asciiname": &city.asciiname,
-        "country": &city.country,
-        "elevation": city.elevation,
-        "fclass": &city.fclass,
-        "latitude": city.latitude,
-        "longitude": city.longitude,
-        "moddate": &city.moddate,
-        "name": &city.name,
-        "population": city.population,
-        "timezone": &city.timezone,
-    })
-}
+type CountryWeights = HashMap<String, f64>;
 
-async fn random_place() -> Result<City> {
-    let database_url = database_url();
-    let auth_token = auth_token()?;
-
-    let points = match cached_city_points() {
-        Some(points) => points,
-        None => {
-            let factors = load_weighted_factors().await?;
-            let points =
-                fetch_city_points(&database_url, &auth_token, &factors).await?;
-            store_city_points(points)
+fn parse_places(data: &'static [u8]) -> Result<Vec<Place>> {
+    let text = std::str::from_utf8(data)
+        .context("cities1000.txt is not valid UTF-8")?;
+    let mut places = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        if line.is_empty() {
+            continue;
         }
+        let fields: Vec<&'static str> = line.split('\t').collect();
+        if fields.len() != 12 {
+            bail!(
+                "cities1000.txt line {} has {} fields, expected 12",
+                index + 1,
+                fields.len()
+            );
+        }
+        let geoname_id = fields[0].parse().with_context(|| {
+            format!("invalid geonameid on line {}", index + 1)
+        })?;
+        let latitude = fields[7].parse().with_context(|| {
+            format!("invalid latitude on line {}", index + 1)
+        })?;
+        let longitude = fields[8].parse().with_context(|| {
+            format!("invalid longitude on line {}", index + 1)
+        })?;
+        let population = fields[9].parse().with_context(|| {
+            format!("invalid population on line {}", index + 1)
+        })?;
+        let elevation = if fields[10].is_empty() {
+            None
+        } else {
+            Some(fields[10].parse().with_context(|| {
+                format!("invalid elevation on line {}", index + 1)
+            })?)
+        };
+        places.push(Place {
+            geoname_id,
+            name: fields[1],
+            ascii_name: fields[2],
+            country_code: fields[4],
+            admin1_code: optional(fields[5]),
+            admin2_code: optional(fields[6]),
+            feature_code: fields[3],
+            latitude,
+            longitude,
+            population,
+            elevation,
+            time_zone: fields[11],
+        });
+    }
+    Ok(places)
+}
+
+fn optional(value: &'static str) -> Option<&'static str> {
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn places() -> Result<&'static [Place]> {
+    if let Some(places) = PLACES.get() {
+        return Ok(places);
+    }
+    let decompressed = miniz_oxide::inflate::decompress_to_vec_zlib(
+        CITIES_ZLIB,
+    )
+    .map_err(|err| {
+        anyhow::anyhow!("failed to decompress embedded cities1000 data: {err}")
+    })?;
+    // The decompressed table is cached for the component lifetime, so its
+    // strings can be borrowed as `'static`.
+    let bytes: &'static [u8] = Box::leak(decompressed.into_boxed_slice());
+    let parsed = parse_places(bytes)?;
+    if parsed.is_empty() {
+        bail!("cities1000.txt contains no places");
+    }
+    let _ = PLACES.set(parsed);
+    PLACES
+        .get()
+        .map(Vec::as_slice)
+        .context("place cache is unavailable")
+}
+
+fn parse_country_weights(raw: &str) -> Result<CountryWeights> {
+    if let Ok(value) = serde_json::from_str::<Value>(raw) {
+        return weights_from_json_value(&value);
+    }
+    parse_relaxed_country_weights(raw)
+        .with_context(|| format!("invalid country weights JSON: {raw}"))
+}
+
+fn weights_from_json_value(value: &Value) -> Result<CountryWeights> {
+    let object = value
+        .as_object()
+        .context("country weights must be a JSON object")?;
+    let mut weights = HashMap::new();
+    for (code, weight) in object {
+        let code = normalize_country_code(code)?;
+        let factor = weight
+            .as_f64()
+            .with_context(|| format!("weight for {code} must be a number"))?;
+        validate_factor(&code, factor)?;
+        weights.insert(code, factor);
+    }
+    Ok(weights)
+}
+
+fn parse_relaxed_country_weights(raw: &str) -> Result<CountryWeights> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|value| value.strip_suffix('}'))
+        .context("country weights must be an object")?;
+    let mut weights = HashMap::new();
+    for entry in inner.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (code, value) = entry.split_once(':').with_context(|| {
+            format!("invalid country weight entry: {entry}")
+        })?;
+        let code = normalize_country_code(
+            code.trim().trim_matches(|c| c == '"' || c == '\''),
+        )?;
+        let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+        let factor = value
+            .parse::<f64>()
+            .with_context(|| format!("weight for {code} must be a number"))?;
+        validate_factor(&code, factor)?;
+        weights.insert(code, factor);
+    }
+    Ok(weights)
+}
+
+fn normalize_country_code(code: &str) -> Result<String> {
+    let code = code.trim().to_ascii_uppercase();
+    if code.is_empty() {
+        bail!("country code must not be empty");
+    }
+    Ok(code)
+}
+
+fn validate_factor(code: &str, factor: f64) -> Result<()> {
+    if !factor.is_finite() || factor < 0.0 {
+        bail!("weight for {code} must be a finite non-negative number");
+    }
+    Ok(())
+}
+
+fn place_weight(
+    place: &Place,
+    country_weights: &CountryWeights,
+    uniform: bool,
+) -> f64 {
+    let factor = country_weights
+        .get(place.country_code)
+        .copied()
+        .unwrap_or(1.0);
+    if factor == 0.0 {
+        return 0.0;
+    }
+    let base = if uniform {
+        1.0
+    } else {
+        place.population.max(1) as f64
     };
-
-    if points.is_empty() {
-        bail!("no weighted cities available");
-    }
-
-    let distribution =
-        WeightedIndex::new(points.iter().map(|(_, weight)| *weight))
-            .context("city weights are invalid")?;
-    let index = distribution.sample(&mut rand::rng());
-    let geonameid = points[index].0;
-
-    let result =
-        turso::execute(&database_url, &auth_token, CITY_SELECT, &[geonameid])
-            .await?;
-    let row = result
-        .rows
-        .first()
-        .with_context(|| format!("city {geonameid} was not found"))?;
-    city_from_row(&result.columns, row)
+    base * factor
 }
 
-fn database_url() -> String {
-    env::var("TURSO_DATABASE_URL")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_DATABASE_URL.to_string())
-}
-
-fn auth_token() -> Result<String> {
-    let token =
-        env::var("TURSO_AUTH_TOKEN").context("TURSO_AUTH_TOKEN must be set")?;
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        bail!("TURSO_AUTH_TOKEN must not be empty");
-    }
-    Ok(token)
-}
-
-async fn load_weighted_factors() -> Result<Value> {
-    if let Ok(hjson) = env::var("WEIGHT_HJSON") {
-        return serde_hjson::from_str(&hjson)
-            .context("failed to parse WEIGHT_HJSON");
-    }
-
-    let url = env::var("WEIGHT_URL")
-        .unwrap_or_else(|_| DEFAULT_WEIGHT_URL.to_string());
-    let (status, body) =
-        http_request(wasip3::http::types::Method::Get, &url, vec![], None)
-            .await?;
-    if !(200..300).contains(&status) {
-        bail!(
-            "weight URL {url} returned HTTP {status}: {}",
-            String::from_utf8_lossy(&body)
-        );
-    }
-    let text =
-        String::from_utf8(body).context("weight HJSON is not valid UTF-8")?;
-    serde_hjson::from_str(&text).context("failed to parse weight HJSON")
-}
-
-struct CandidateCity {
-    geonameid: i64,
-    population: f64,
-    country: String,
-    asciiname: String,
-}
-
-async fn fetch_city_points(
-    database_url: &str,
-    auth_token: &str,
-    factors: &Value,
-) -> Result<Vec<(i64, f64)>> {
-    let base_population = factors
-        .get("base_population")
-        .and_then(Value::as_i64)
-        .unwrap_or(DEFAULT_BASE_POPULATION);
-    let result = turso::execute(
-        database_url,
-        auth_token,
-        CANDIDATE_SELECT,
-        &[base_population],
-    )
-    .await?;
-
-    let rows = result
-        .rows
-        .into_iter()
-        .map(|row| {
-            let geonameid = row
-                .first()
-                .and_then(DbValue::as_i64)
-                .context("candidate row is missing geonameid")?;
-            let population = row
-                .get(1)
-                .and_then(DbValue::as_i64)
-                .context("candidate row is missing population")?;
-            let country = row
-                .get(2)
-                .and_then(DbValue::as_str)
-                .context("candidate row is missing country")?
-                .to_string();
-            let asciiname = row
-                .get(3)
-                .and_then(DbValue::as_str)
-                .context("candidate row is missing asciiname")?
-                .to_string();
-            Ok(CandidateCity {
-                geonameid,
-                population: population as f64,
-                country,
-                asciiname,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    build_weighted_candidates(
-        &rows,
-        factors.get("country").and_then(Value::as_object),
-        factors.get("city").and_then(Value::as_object),
-    )
-}
-
-fn build_weighted_candidates(
-    rows: &[CandidateCity],
-    weighted_countries: Option<&Map<String, Value>>,
-    weighted_cities: Option<&Map<String, Value>>,
-) -> Result<Vec<(i64, f64)>> {
-    let mut points = Vec::new();
-    for row in rows {
-        if let Some(countries) = weighted_countries {
-            if let Some(factor) = countries.get(&row.country) {
-                let factor = factor.as_f64().with_context(|| {
-                    format!(
-                        "country weight for {} is not a number",
-                        row.country
-                    )
-                })?;
-                points.push((row.geonameid, row.population * factor));
-            }
-        } else {
-            points.push((row.geonameid, row.population));
-        }
-
-        if let Some(cities) = weighted_cities {
-            if let Some(factor) = cities.get(&row.asciiname) {
-                let factor = factor.as_f64().with_context(|| {
-                    format!("city weight for {} is not a number", row.asciiname)
-                })?;
-                points.push((row.geonameid, row.population * factor));
-            }
-        } else {
-            points.push((row.geonameid, row.population));
-        }
-    }
-    Ok(points)
-}
-
-fn city_from_row(columns: &[String], row: &[DbValue]) -> Result<City> {
-    Ok(City {
-        geonameid: db_i64(columns, row, "geonameid")?,
-        alternatenames: db_text(columns, row, "alternatenames")?,
-        asciiname: db_text(columns, row, "asciiname")?,
-        country: db_text(columns, row, "country")?,
-        elevation: db_optional_i64(columns, row, "elevation")?,
-        fclass: db_text(columns, row, "fclass")?,
-        latitude: db_f64(columns, row, "latitude")?,
-        longitude: db_f64(columns, row, "longitude")?,
-        moddate: db_text(columns, row, "moddate")?,
-        name: db_text(columns, row, "name")?,
-        population: db_i64(columns, row, "population")?,
-        timezone: db_text(columns, row, "timezone")?,
-    })
-}
-
-fn column<'a>(
-    columns: &[String],
-    row: &'a [DbValue],
-    name: &str,
-) -> Result<&'a DbValue> {
-    let index = columns
+fn sample_place<'a>(
+    places: &'a [Place],
+    country_weights: &CountryWeights,
+    uniform: bool,
+) -> Result<&'a Place> {
+    let weights: Vec<f64> = places
         .iter()
-        .position(|column| column == name)
-        .with_context(|| format!("query result is missing column {name}"))?;
-    row.get(index)
-        .with_context(|| format!("query row is missing column {name}"))
+        .map(|place| place_weight(place, country_weights, uniform))
+        .collect();
+    let distribution = WeightedIndex::new(weights).context(
+        "failed to build weighted distribution (are all weights zero?)",
+    )?;
+    let mut rng = rand::rng();
+    let index = distribution.sample(&mut rng);
+    places
+        .get(index)
+        .context("weighted distribution returned an invalid index")
 }
 
-fn db_i64(columns: &[String], row: &[DbValue], name: &str) -> Result<i64> {
-    column(columns, row, name)?
-        .as_i64()
-        .with_context(|| format!("column {name} is not an integer"))
+fn random_place(
+    country_weights: &CountryWeights,
+    uniform: bool,
+) -> Result<Place> {
+    sample_place(places()?, country_weights, uniform).copied()
 }
 
-fn db_optional_i64(
-    columns: &[String],
-    row: &[DbValue],
-    name: &str,
-) -> Result<Option<i64>> {
-    match column(columns, row, name)? {
-        DbValue::Null => Ok(None),
-        value => value
-            .as_i64()
-            .map(Some)
-            .with_context(|| format!("column {name} is not an integer")),
-    }
+fn summary(place: &Place) -> String {
+    format!(
+        "{}, {} (population {}, {}, {}, {})",
+        place.name,
+        place.country_code,
+        place.population,
+        place.latitude,
+        place.longitude,
+        place.time_zone
+    )
 }
 
-fn db_f64(columns: &[String], row: &[DbValue], name: &str) -> Result<f64> {
-    column(columns, row, name)?
-        .as_f64()
-        .with_context(|| format!("column {name} is not a number"))
-}
-
-fn db_text(columns: &[String], row: &[DbValue], name: &str) -> Result<String> {
-    match column(columns, row, name)? {
-        DbValue::Text(value) => Ok(value.clone()),
-        DbValue::Null => Ok(String::new()),
-        _ => bail!("column {name} is not text"),
-    }
-}
-
-fn cache() -> &'static Mutex<Option<SharedCityPoints>> {
-    CITY_POINTS_CACHE.get_or_init(|| Mutex::new(None))
-}
-
-fn cached_city_points() -> Option<SharedCityPoints> {
-    cache()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .clone()
-}
-
-fn store_city_points(points: CityPoints) -> SharedCityPoints {
-    let points = Arc::new(points);
-    *cache().lock().unwrap_or_else(|err| err.into_inner()) =
-        Some(Arc::clone(&points));
-    points
+fn place_json(place: &Place) -> Value {
+    json!({
+        "geoname_id": place.geoname_id,
+        "name": place.name,
+        "ascii_name": place.ascii_name,
+        "country_code": place.country_code,
+        "admin1_code": place.admin1_code,
+        "admin2_code": place.admin2_code,
+        "feature_code": place.feature_code,
+        "latitude": place.latitude,
+        "longitude": place.longitude,
+        "population": place.population,
+        "elevation": place.elevation,
+        "time_zone": place.time_zone,
+    })
 }
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_guest {
     use wasip3::cli;
 
-    use crate::random_place;
+    use crate::{parse_country_weights, place_json, random_place, summary};
 
-    wit_bindgen::generate!({ world: "place-random", path: "wit", generate_all });
+    wit_bindgen::generate!({
+        world: "place-random",
+        path: "wit",
+        generate_all,
+    });
 
     struct Component;
 
+    fn wit_error(
+        err: anyhow::Error,
+    ) -> exports::lachuoi::place_random::place::Error {
+        exports::lachuoi::place_random::place::Error::Failed(format!("{err:#}"))
+    }
+
+    fn to_wit_place(
+        place: crate::Place,
+    ) -> exports::lachuoi::place_random::place::Place {
+        exports::lachuoi::place_random::place::Place {
+            geoname_id: place.geoname_id,
+            name: place.name.to_string(),
+            ascii_name: place.ascii_name.to_string(),
+            country_code: place.country_code.to_string(),
+            admin1_code: place.admin1_code.map(str::to_string),
+            admin2_code: place.admin2_code.map(str::to_string),
+            feature_code: place.feature_code.to_string(),
+            latitude: place.latitude,
+            longitude: place.longitude,
+            population: place.population,
+            elevation: place.elevation,
+            time_zone: place.time_zone.to_string(),
+        }
+    }
+
     impl exports::lachuoi::place_random::place::Guest for Component {
         async fn get_random_place() -> Result<
-            exports::lachuoi::place_random::place::City,
+            exports::lachuoi::place_random::place::Place,
             exports::lachuoi::place_random::place::Error,
         > {
-            let city = random_place().await.map_err(|err| {
-                exports::lachuoi::place_random::place::Error::Failed(format!(
-                    "{err:#}"
-                ))
-            })?;
-            Ok(exports::lachuoi::place_random::place::City {
-                geonameid: city.geonameid,
-                alternatenames: city.alternatenames,
-                asciiname: city.asciiname,
-                country: city.country,
-                elevation: city.elevation,
-                fclass: city.fclass,
-                latitude: city.latitude,
-                longitude: city.longitude,
-                moddate: city.moddate,
-                name: city.name,
-                population: city.population,
-                timezone: city.timezone,
-            })
+            let weights = crate::CountryWeights::new();
+            let place = random_place(&weights, false).map_err(wit_error)?;
+            Ok(to_wit_place(place))
+        }
+
+        async fn get_random_place_with_weights(
+            country_weights_json: String,
+        ) -> Result<
+            exports::lachuoi::place_random::place::Place,
+            exports::lachuoi::place_random::place::Error,
+        > {
+            let weights = parse_country_weights(&country_weights_json)
+                .map_err(wit_error)?;
+            let place = random_place(&weights, false).map_err(wit_error)?;
+            Ok(to_wit_place(place))
         }
     }
 
@@ -365,13 +334,29 @@ mod wasm_guest {
 
     export!(Component);
 
+    fn set_country_weights(
+        target: &mut crate::CountryWeights,
+        seen: &mut bool,
+        raw: &str,
+    ) -> Result<(), String> {
+        if *seen {
+            return Err(
+                "country weights may only be specified once".to_string()
+            );
+        }
+        *target =
+            parse_country_weights(raw).map_err(|err| format!("{err:#}"))?;
+        *seen = true;
+        Ok(())
+    }
+
     async fn run_cli() -> Result<(), String> {
-        let args: Vec<String> = cli::environment::get_arguments()
-            .into_iter()
-            .skip(1)
-            .collect();
+        let mut args = cli::environment::get_arguments().into_iter().skip(1);
         let mut json_output = false;
-        for arg in args {
+        let mut uniform = false;
+        let mut country_weights = crate::CountryWeights::new();
+        let mut weights_seen = false;
+        while let Some(arg) = args.next() {
             match arg.as_str() {
                 "-h" | "--help" => {
                     stdout(HELP).await?;
@@ -386,28 +371,50 @@ mod wasm_guest {
                     return Ok(());
                 }
                 "--json" => json_output = true,
+                "--uniform" => uniform = true,
+                "--weights" | "--country-weights" => {
+                    let raw = args.next().ok_or_else(|| {
+                        format!("{arg} requires a JSON argument\n\n{HELP}")
+                    })?;
+                    set_country_weights(
+                        &mut country_weights,
+                        &mut weights_seen,
+                        &raw,
+                    )?;
+                }
                 other => {
+                    if let Some((flag, raw)) = other.split_once('=') {
+                        if matches!(flag, "--weights" | "--country-weights") {
+                            set_country_weights(
+                                &mut country_weights,
+                                &mut weights_seen,
+                                raw,
+                            )?;
+                            continue;
+                        }
+                    }
+                    if other.trim_start().starts_with('{') {
+                        set_country_weights(
+                            &mut country_weights,
+                            &mut weights_seen,
+                            other,
+                        )?;
+                        continue;
+                    }
                     return Err(format!("unknown argument: {other}\n\n{HELP}"));
                 }
             }
         }
 
-        let city = random_place().await.map_err(|err| format!("{err:#}"))?;
+        let place = random_place(&country_weights, uniform)
+            .map_err(|err| format!("{err:#}"))?;
         if json_output {
-            let value = crate::city_json(&city);
+            let value = place_json(&place);
             let text = serde_json::to_string_pretty(&value)
                 .map_err(|err| format!("failed to encode JSON: {err}"))?;
             stdout(&format!("{text}\n")).await?;
         } else {
-            stdout(&format!(
-                "{} ({}) - population {}, {:.3}, {:.3}\n",
-                city.name,
-                city.country,
-                city.population,
-                city.latitude,
-                city.longitude
-            ))
-            .await?;
+            stdout(&format!("{}\n", summary(&place))).await?;
         }
         Ok(())
     }
@@ -438,127 +445,227 @@ mod wasm_guest {
             .map_err(|err| format!("stderr error: {err:?}"))
     }
 
-    const HELP: &str =
-        "place-random — pick a weighted random city from GeoNames
+    const HELP: &str = r#"place-random — pick a weighted random place from GeoNames cities1000
 
 USAGE:
-    place-random [--json]
+    place-random [OPTIONS]
 
 OPTIONS:
-    --json       Print the city as pretty-printed JSON
-    -h, --help   Show this help
-    -V, --version
-";
+    --country-weights <JSON>   Country weight factors as JSON,
+                               e.g. '{"DE": 3, "CN": 0}'. Unlisted
+                               countries use 1; 0 excludes the country.
+    --weights <JSON>           Alias for --country-weights.
+    --uniform                  Weight all places equally instead of by
+                               population.
+    --json                     Print the place as pretty-printed JSON.
+    -h, --help                 Show this help.
+    -V, --version              Show the version.
+
+By default each place is weighted by its population (minimum 1) multiplied
+by its country factor.
+
+A country weights object may also be passed as a positional argument:
+    place-random '{"DE": 3, "CN": 0}'
+"#;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn candidate(
-        geonameid: i64,
-        population: f64,
-        country: &str,
-        asciiname: &str,
-    ) -> CandidateCity {
-        CandidateCity {
-            geonameid,
+    fn sample_row(
+        geoname_id: &str,
+        name: &str,
+        ascii_name: &str,
+        country_code: &str,
+        admin1: &str,
+        admin2: &str,
+        feature_code: &str,
+        latitude: &str,
+        longitude: &str,
+        population: &str,
+        elevation: &str,
+        time_zone: &str,
+    ) -> String {
+        [
+            geoname_id,
+            name,
+            ascii_name,
+            feature_code,
+            country_code,
+            admin1,
+            admin2,
+            latitude,
+            longitude,
             population,
-            country: country.to_string(),
-            asciiname: asciiname.to_string(),
+            elevation,
+            time_zone,
+        ]
+        .join("\t")
+    }
+
+    fn parse_rows(rows: &[String]) -> Vec<Place> {
+        let data: &'static [u8] =
+            Box::leak(rows.join("\n").into_bytes().into_boxed_slice());
+        parse_places(data).unwrap()
+    }
+
+    fn test_place(
+        geoname_id: i64,
+        name: &'static str,
+        country_code: &'static str,
+        population: i64,
+    ) -> Place {
+        Place {
+            geoname_id,
+            name,
+            ascii_name: name,
+            country_code,
+            admin1_code: None,
+            admin2_code: None,
+            feature_code: "PPL",
+            latitude: 0.0,
+            longitude: 0.0,
+            population,
+            elevation: None,
+            time_zone: "UTC",
         }
     }
 
     #[test]
-    fn weights_country_and_city_independently() {
-        let rows = vec![
-            candidate(1, 100.0, "KR", "Seoul"),
-            candidate(2, 200.0, "TH", "Bangkok"),
-            candidate(3, 300.0, "US", "New York"),
-        ];
-        let country = json!({"KR": 0.5, "TH": 0.25});
-        let city = json!({"Bangkok": 0.75});
-
-        let points = build_weighted_candidates(
-            &rows,
-            country.as_object(),
-            city.as_object(),
-        )
-        .unwrap();
-
-        assert_eq!(points, vec![(1, 50.0), (2, 50.0), (2, 150.0)]);
-    }
-
-    #[test]
-    fn missing_weight_maps_append_unweighted() {
-        let rows = vec![candidate(1, 100.0, "KR", "Seoul")];
-
-        let points = build_weighted_candidates(&rows, None, None).unwrap();
-
-        assert_eq!(points, vec![(1, 100.0), (1, 100.0)]);
-    }
-
-    #[test]
-    fn zero_country_weight_excludes_city() {
-        let rows = vec![
-            candidate(1, 100.0, "CN", "Beijing"),
-            candidate(2, 100.0, "KR", "Seoul"),
-        ];
-        let country = json!({"CN": 0, "KR": 1});
-        let city = json!({});
-
-        let points = build_weighted_candidates(
-            &rows,
-            country.as_object(),
-            city.as_object(),
-        )
-        .unwrap();
-
-        assert_eq!(points, vec![(1, 0.0), (2, 100.0)]);
-    }
-
-    #[test]
-    fn builds_city_from_named_columns() {
-        let columns: Vec<String> = [
-            "geonameid",
-            "alternatenames",
-            "asciiname",
-            "country",
-            "elevation",
-            "fclass",
-            "latitude",
-            "longitude",
-            "moddate",
-            "name",
-            "population",
-            "timezone",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-        let row = vec![
-            DbValue::Integer(1835848),
-            DbValue::Text("Seoul,Soul".to_string()),
-            DbValue::Text("Seoul".to_string()),
-            DbValue::Text("KR".to_string()),
-            DbValue::Null,
-            DbValue::Text("P".to_string()),
-            DbValue::Real(37.566),
-            DbValue::Real(126.9784),
-            DbValue::Text("2024-08-16".to_string()),
-            DbValue::Text("Seoul".to_string()),
-            DbValue::Integer(10_349_312),
-            DbValue::Text("Asia/Seoul".to_string()),
-        ];
-
-        let city = city_from_row(&columns, &row).unwrap();
-        assert_eq!(city.geonameid, 1835848);
-        assert_eq!(city.name, "Seoul");
-        assert_eq!(city.elevation, None);
-        assert_eq!(city.latitude, 37.566);
-        assert_eq!(
-            city_json(&city)["timezone"],
-            Value::String("Asia/Seoul".to_string())
+    fn parses_cities1000_rows() {
+        let row = sample_row(
+            "1835848",
+            "Seoul",
+            "Seoul",
+            "KR",
+            "11",
+            "",
+            "PPLC",
+            "37.566",
+            "126.9784",
+            "10349312",
+            "38",
+            "Asia/Seoul",
         );
+        assert_eq!(
+            parse_rows(&[row]),
+            vec![Place {
+                geoname_id: 1_835_848,
+                name: "Seoul",
+                ascii_name: "Seoul",
+                country_code: "KR",
+                admin1_code: Some("11"),
+                admin2_code: None,
+                feature_code: "PPLC",
+                latitude: 37.566,
+                longitude: 126.9784,
+                population: 10_349_312,
+                elevation: Some(38),
+                time_zone: "Asia/Seoul",
+            }]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_rows() {
+        let data: &'static [u8] =
+            Box::leak(b"1\ttoo\tshort".to_vec().into_boxed_slice());
+        assert!(parse_places(data).is_err());
+    }
+
+    #[test]
+    fn embeds_cities1000() {
+        let places = places().unwrap();
+        assert_eq!(places.len(), 172_462);
+        let seoul = places
+            .iter()
+            .find(|place| place.geoname_id == 1_835_848)
+            .unwrap();
+        assert_eq!(seoul.name, "Seoul");
+        assert_eq!(seoul.country_code, "KR");
+        assert_eq!(seoul.population, 10_349_312);
+        assert_eq!(seoul.latitude, 37.566);
+        assert_eq!(seoul.longitude, 126.9784);
+        assert_eq!(seoul.time_zone, "Asia/Seoul");
+    }
+
+    #[test]
+    fn parses_country_weights() {
+        let weights = parse_country_weights(r#"{"de": 3, "CN": 0}"#).unwrap();
+        assert_eq!(weights.get("DE"), Some(&3.0));
+        assert_eq!(weights.get("CN"), Some(&0.0));
+
+        let relaxed = parse_country_weights("{ DE: 3, CN: 0 }").unwrap();
+        assert_eq!(relaxed, weights);
+    }
+
+    #[test]
+    fn rejects_invalid_country_weights() {
+        assert!(parse_country_weights("[]").is_err());
+        assert!(parse_country_weights(r#"{"DE": -1}"#).is_err());
+        assert!(parse_country_weights(r#"{"DE": "3"}"#).is_err());
+        assert!(parse_country_weights("{ DE: nope }").is_err());
+    }
+
+    #[test]
+    fn applies_country_weight_factors() {
+        let weights = parse_country_weights(r#"{"DE": 3, "CN": 0}"#).unwrap();
+        let germany = test_place(1, "Berlin", "DE", 1000);
+        let china = test_place(2, "Beijing", "CN", 1000);
+        let france = test_place(3, "Paris", "FR", 1000);
+
+        assert_eq!(place_weight(&germany, &weights, false), 3000.0);
+        assert_eq!(place_weight(&china, &weights, false), 0.0);
+        assert_eq!(place_weight(&france, &weights, false), 1000.0);
+        assert_eq!(place_weight(&germany, &weights, true), 3.0);
+    }
+
+    #[test]
+    fn excluded_country_is_never_picked() {
+        let places = vec![
+            test_place(1, "Berlin", "DE", 100),
+            test_place(2, "Beijing", "CN", 100),
+            test_place(3, "Paris", "FR", 100),
+        ];
+        let weights = parse_country_weights(r#"{"DE": 3, "CN": 0}"#).unwrap();
+        for _ in 0..100 {
+            let picked = sample_place(&places, &weights, false).unwrap();
+            assert_ne!(picked.country_code, "CN");
+        }
+
+        let all_zero =
+            parse_country_weights(r#"{"DE": 0, "CN": 0, "FR": 0}"#).unwrap();
+        assert!(sample_place(&places, &all_zero, false).is_err());
+    }
+
+    #[test]
+    fn random_place_uses_embedded_data() {
+        let weights = CountryWeights::new();
+        let place = random_place(&weights, false).unwrap();
+        assert!(!place.name.is_empty());
+        assert!(!place.country_code.is_empty());
+    }
+
+    #[test]
+    fn formats_summary() {
+        let mut place = test_place(1_835_848, "Seoul", "KR", 10_349_312);
+        place.latitude = 37.566;
+        place.longitude = 126.9784;
+        place.time_zone = "Asia/Seoul";
+        assert_eq!(
+            summary(&place),
+            "Seoul, KR (population 10349312, 37.566, 126.9784, Asia/Seoul)"
+        );
+    }
+
+    #[test]
+    fn serializes_place_json() {
+        let place = test_place(1, "Berlin", "DE", 1000);
+        let value = place_json(&place);
+        assert_eq!(value["geoname_id"], json!(1));
+        assert_eq!(value["name"], json!("Berlin"));
+        assert_eq!(value["admin1_code"], Value::Null);
+        assert_eq!(value["elevation"], Value::Null);
     }
 }
