@@ -2,7 +2,7 @@
 name = "place-random"
 authors = ["Seungjin Kim <seungjin@seungjin.net>"]
 description = "sky.seungjin.net/random-place"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 
 [lib]
