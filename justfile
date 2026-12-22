@@ -100,4 +100,7 @@ build:
     cargo build --release
 
 run *args: build
-    @wasmtime run -S p3 {{wasm}} "$@"
+    @wasmtime run -S p3 -S http {{wasm}} "$@"
+
+serve addr="127.0.0.1:8080": build
+    @wasmtime serve --addr {{addr}} {{wasm}}

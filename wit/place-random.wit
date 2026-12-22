@@ -35,8 +35,11 @@ interface place {
         -> result<place, error>;
 }
 
-/// Exports both the reusable interface and the WASI p3 CLI command.
+/// Exports the reusable interface, the WASI p3 CLI command, and an HTTP
+/// handler for `wasmtime serve`.
 world place-random {
     include wasi:cli/command@0.3.0;
+    import wasi:http/types@0.3.0;
     export place;
+    export wasi:http/handler@0.3.0;
 }

@@ -7,15 +7,17 @@ A WASI Preview 3 component written in Rust that picks a weighted random place
 from GeoNames' `cities1000.txt` (`ref/cities1000.txt`), prepared and compressed
 at build time.
 
-The same component is both:
+The same component is:
 
 * a **command-line app** exported through `wasi:cli/run@0.3.0`, runnable with
   `wasmtime run`; and
+* an **HTTP service** exported through `wasi:http/handler@0.3.0`, servable
+  with `wasmtime serve`; and
 * a **reusable component interface** exported as
   `lachuoi:place-random/place@0.1.0`, importable by other WASI p3 components
   and composed with `wac plug`.
 
-It does not run an HTTP server and makes no network requests.
+It makes no outgoing network requests.
 
 ## How it works
 
@@ -35,7 +37,7 @@ It does not run an HTTP server and makes no network requests.
    weights are zero, the call returns an error.
 7. The parsed places and country groups are cached in a `OnceLock` for the
    lifetime of the component instance.
-8. The CLI and the component export share the same selection logic.
+8. The CLI, HTTP handler, and component export share the same selection logic.
 
 ## CLI
 
@@ -87,10 +89,49 @@ object may also be given as a bare positional argument.
 The manual equivalent of `just run` is:
 
 ```bash
-wasmtime run -S p3 target/wasm32-wasip3/release/place_random.wasm
+wasmtime run -S p3 -S http target/wasm32-wasip3/release/place_random.wasm
 ```
 
-No `-S http`, network, or environment flags are needed.
+`-S http` is needed because the component imports `wasi:http/types@0.3.0` for
+its HTTP export. No network or environment flags are needed.
+
+## HTTP server
+
+The same component can be served over HTTP with `wasmtime serve`:
+
+```bash
+just serve
+```
+
+or directly:
+
+```bash
+wasmtime serve --addr 127.0.0.1:8080 target/wasm32-wasip3/release/place_random.wasm
+```
+
+`GET /` (or `GET /random`) returns one random place as JSON, using the same
+pretty-printed schema as `--json`:
+
+```bash
+curl http://127.0.0.1:8080/
+curl 'http://127.0.0.1:8080/?format=text'
+curl 'http://127.0.0.1:8080/?uniform=true'
+curl 'http://127.0.0.1:8080/?weights=%7B%22DE%22%3A3%2C%22CN%22%3A0%7D'
+```
+
+The query parameters mirror the CLI options:
+
+| Query parameter | Description |
+| :--- | :--- |
+| `uniform` | Present without a value, or `true`/`false`, to weight places within the selected country equally. |
+| `weights` / `country-weights` | URL-encoded country weights JSON object, e.g. `%7B%22DE%22%3A3%2C%22CN%22%3A0%7D`. |
+| `format` | `json` (default) or `text` for the one-line human-readable summary. |
+
+Unknown query parameters and invalid values return `400 Bad Request` with a
+JSON error body (`{"error": "..."}`). Unknown paths return `404`, and methods
+other than `GET`/`HEAD` return `405` with an `Allow: GET, HEAD` header. `HEAD`
+returns the same headers without a body. Responses include
+`Cache-Control: no-store`.
 
 ## Country weights
 
@@ -156,14 +197,18 @@ interface place {
 
 world place-random {
     include wasi:cli/command@0.3.0;
+    import wasi:http/types@0.3.0;
     export place;
+    export wasi:http/handler@0.3.0;
 }
 ```
 
 `get-random-place` selects a country uniformly, then a place within it
 weighted by population. `get-random-place-with-weights` accepts the same
 country weights JSON string as the CLI and uses those factors for the country
-stage.
+stage. The `wasi:http/handler` export serves the HTTP API described above; the
+component only needs `wasi:http/types` imported so the host owns the request
+and response resource types.
 
 Another component can import it by adding the WIT file to its `wit/deps/`
 directory and importing:
@@ -185,10 +230,11 @@ wac plug target/wasm32-wasip3/release/my_app.wasm \
   -o composed.wasm
 ```
 
-The composed component does not need `wasi:http/client@0.3.0`; run it with:
+The composed component does not need `wasi:http/client@0.3.0`, but it inherits
+the `wasi:http/types@0.3.0` import from `place_random.wasm`; run it with:
 
 ```bash
-wasmtime run -S p3 composed.wasm
+wasmtime run -S p3 -S http composed.wasm
 ```
 
 ## Response fields
@@ -273,10 +319,12 @@ columns and compressed before it is embedded.
 just run
 just run --json
 just run --weights '{"DE": 3, "CN": 0}'
+just serve
 ```
 
 `just run` builds the component and executes it with
-`wasmtime run -S p3`.
+`wasmtime run -S p3 -S http`. `just serve` builds it and runs
+`wasmtime serve --addr 127.0.0.1:8080`.
 
 ### Test and lint
 
@@ -292,7 +340,8 @@ just lint        # clippy + rustfmt check
 | :--- | :--- |
 | `just` | Default: runs `just test`, then `cargo build --release`. |
 | `just build` | Builds the release WASIp3 component. |
-| `just run [args]` | Builds and runs the CLI with `wasmtime run -S p3`. Arguments are passed through unchanged. |
+| `just run [args]` | Builds and runs the CLI with `wasmtime run -S p3 -S http`. Arguments are passed through unchanged. |
+| `just serve [addr]` | Builds and serves the HTTP API with `wasmtime serve` (default `127.0.0.1:8080`). |
 | `just test` | Runs `just lint` and `just test-unit`. |
 | `just lint` | Runs `cargo clippy --all-features -- -D warnings` and `cargo fmt -- --check`. |
 | `just test-unit` | Runs `cargo test` against the host target. |
@@ -367,14 +416,14 @@ file.
 | Path | Purpose |
 | :--- | :--- |
 | `build.rs` | Strips unused columns from `cities1000.txt` and writes the compressed table embedded by the crate. |
-| `src/lib.rs` | Decompression, TSV parsing, weighting, selection logic, CLI, custom interface export, and tests. |
+| `src/lib.rs` | Decompression, TSV parsing, weighting, selection logic, CLI, HTTP handler, custom interface export, and tests. |
 | `ref/cities1000.txt` | GeoNames city data source (not embedded raw). |
 | `ref/cities1000.zip` | Downloaded GeoNames archive (not embedded). |
-| `wit/place-random.wit` | Custom `lachuoi:place-random/place@0.1.0` interface and CLI world. |
-| `wit/deps/` | Vendored WASI `0.3.0` WIT definitions. |
+| `wit/place-random.wit` | Custom `lachuoi:place-random/place@0.1.0` interface, CLI, and HTTP handler world. |
+| `wit/deps/` | Vendored WASI `0.3.0` WIT definitions (including `http.wit`). |
 | `Cargo.toml`, `Cargo.lock` | Rust package metadata and pinned dependencies. |
 | `.cargo/config.toml` | Default target (`wasm32-wasip3`) and git-over-CLI fetching. |
-| `justfile` | Build, test, run, and release recipes. |
+| `justfile` | Build, test, run, serve, and release recipes. |
 | `.github/workflows/` | Build/test and tag-release workflows. |
 | `env.sample` | Placeholder documenting that no environment variables are needed. |
 | `LICENSE` | GNU Affero General Public License v3.0. |
@@ -393,8 +442,11 @@ file.
 * There is no minimum-population option; all 172,462 rows are candidates.
 * The TSV is parsed on the first call for each component instance and cached;
   restart the process to reparse it.
-* There are no end-to-end tests in the repository; the CLI and composition
-  paths should be smoke-tested with Wasmtime after dependency updates.
+* Because the component exports `wasi:http/handler`, `wasmtime run` needs
+  `-S http` in addition to `-S p3`; `wasmtime serve` needs no extra flags.
+* There are no end-to-end tests in the repository; the CLI, HTTP, and
+  composition paths should be smoke-tested with Wasmtime after dependency
+  updates.
 ## License
 
 This project is licensed under the GNU Affero General Public License,

@@ -330,11 +330,149 @@ fn place_json(place: &Place) -> Value {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseFormat {
+    Json,
+    Text,
+}
+
+#[derive(Debug, PartialEq)]
+struct QueryParams {
+    uniform: bool,
+    format: ResponseFormat,
+    country_weights: Option<CountryWeights>,
+}
+
+fn parse_query(query: &str) -> Result<QueryParams, String> {
+    let mut uniform = false;
+    let mut format = ResponseFormat::Json;
+    let mut country_weights: Option<CountryWeights> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_name, raw_value) = match pair.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (pair, None),
+        };
+        let name = percent_decode(raw_name)?;
+        let value = match raw_value {
+            Some(value) => Some(percent_decode(value)?),
+            None => None,
+        };
+        match name.as_str() {
+            "uniform" => {
+                uniform = match value.as_deref() {
+                    None => true,
+                    Some(value) => match value.to_ascii_lowercase().as_str() {
+                        "1" | "true" | "yes" | "on" => true,
+                        "0" | "false" | "no" | "off" => false,
+                        _ => {
+                            return Err(format!(
+                                "invalid value for uniform: {value}"
+                            ));
+                        }
+                    },
+                };
+            }
+            "format" => {
+                let value = value
+                    .ok_or_else(|| "format requires a value".to_string())?;
+                format = match value.to_ascii_lowercase().as_str() {
+                    "json" => ResponseFormat::Json,
+                    "text" | "txt" => ResponseFormat::Text,
+                    _ => {
+                        return Err(format!(
+                            "invalid format: {value} (expected json or text)"
+                        ));
+                    }
+                };
+            }
+            "weights" | "country-weights" => {
+                if country_weights.is_some() {
+                    return Err("country weights may only be specified once"
+                        .to_string());
+                }
+                let raw = value
+                    .ok_or_else(|| format!("{name} requires a JSON value"))?;
+                let parsed = parse_country_weights(&raw)
+                    .map_err(|err| format!("{err:#}"))?;
+                country_weights = Some(parsed);
+            }
+            other => {
+                return Err(format!("unknown query parameter: {other}"));
+            }
+        }
+    }
+    Ok(QueryParams {
+        uniform,
+        format,
+        country_weights,
+    })
+}
+
+fn percent_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                output.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                let high = bytes
+                    .get(index + 1)
+                    .copied()
+                    .and_then(hex_value)
+                    .ok_or_else(|| {
+                        "invalid percent-encoding in query".to_string()
+                    })?;
+                let low = bytes
+                    .get(index + 2)
+                    .copied()
+                    .and_then(hex_value)
+                    .ok_or_else(|| {
+                        "invalid percent-encoding in query".to_string()
+                    })?;
+                output.push(high * 16 + low);
+                index += 3;
+            }
+            byte => {
+                output.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(output)
+        .map_err(|_| "query contains invalid UTF-8".to_string())
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn error_json(message: &str) -> String {
+    let value = json!({ "error": message });
+    let text = serde_json::to_string(&value)
+        .unwrap_or_else(|_| r#"{"error":"internal error"}"#.to_string());
+    format!("{text}\n")
+}
+
 #[cfg(target_arch = "wasm32")]
 mod wasm_guest {
     use wasip3::cli;
 
-    use crate::{parse_country_weights, place_json, random_place, summary};
+    use crate::{
+        error_json, parse_country_weights, parse_query, place_json,
+        random_place, summary, CountryWeights, ResponseFormat,
+    };
 
     wit_bindgen::generate!({
         world: "place-random",
@@ -402,6 +540,145 @@ mod wasm_guest {
                 }
             }
         }
+    }
+
+    impl exports::wasi::http::handler::Guest for Component {
+        async fn handle(
+            request: wasi::http::types::Request,
+        ) -> Result<wasi::http::types::Response, wasi::http::types::ErrorCode>
+        {
+            use wasi::http::types::Method;
+
+            let is_head = matches!(request.get_method(), Method::Head);
+            if !is_head && !matches!(request.get_method(), Method::Get) {
+                return http_response(
+                    405,
+                    "application/json; charset=utf-8",
+                    error_json("method not allowed"),
+                    false,
+                    &[("allow", "GET, HEAD")],
+                );
+            }
+
+            let path_with_query =
+                request.get_path_with_query().unwrap_or_default();
+            let (path, query) = match path_with_query.split_once('?') {
+                Some((path, query)) => (path, query),
+                None => (path_with_query.as_str(), ""),
+            };
+            if path != "/" && path != "/random" {
+                return http_response(
+                    404,
+                    "application/json; charset=utf-8",
+                    error_json(&format!("unknown path: {path}")),
+                    is_head,
+                    &[],
+                );
+            }
+
+            let params = match parse_query(query) {
+                Ok(params) => params,
+                Err(err) => {
+                    return http_response(
+                        400,
+                        "application/json; charset=utf-8",
+                        error_json(&err),
+                        is_head,
+                        &[],
+                    );
+                }
+            };
+            let weights =
+                params.country_weights.unwrap_or_else(CountryWeights::new);
+            let place = match random_place(&weights, params.uniform) {
+                Ok(place) => place,
+                Err(err) => {
+                    return http_response(
+                        500,
+                        "application/json; charset=utf-8",
+                        error_json(&format!("{err:#}")),
+                        is_head,
+                        &[],
+                    );
+                }
+            };
+            let (content_type, body) = match params.format {
+                ResponseFormat::Json => {
+                    let value = place_json(&place);
+                    match serde_json::to_string_pretty(&value) {
+                        Ok(text) => (
+                            "application/json; charset=utf-8",
+                            format!("{text}\n"),
+                        ),
+                        Err(err) => {
+                            return http_response(
+                                500,
+                                "application/json; charset=utf-8",
+                                error_json(&format!(
+                                    "failed to encode JSON: {err}"
+                                )),
+                                is_head,
+                                &[],
+                            );
+                        }
+                    }
+                }
+                ResponseFormat::Text => (
+                    "text/plain; charset=utf-8",
+                    format!("{}\n", summary(&place)),
+                ),
+            };
+            http_response(200, content_type, body, is_head, &[])
+        }
+    }
+
+    fn http_response(
+        status: u16,
+        content_type: &str,
+        body: String,
+        head_only: bool,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<wasi::http::types::Response, wasi::http::types::ErrorCode> {
+        let internal_error = || {
+            wasi::http::types::ErrorCode::InternalError(Some(
+                "failed to build response".to_string(),
+            ))
+        };
+        let headers = wasi::http::types::Fields::new();
+        headers
+            .append("content-type", content_type.as_bytes())
+            .map_err(|_| internal_error())?;
+        headers
+            .append("cache-control", b"no-store")
+            .map_err(|_| internal_error())?;
+        let content_length = body.len().to_string();
+        headers
+            .append("content-length", content_length.as_bytes())
+            .map_err(|_| internal_error())?;
+        for (name, value) in extra_headers {
+            headers
+                .append(name, value.as_bytes())
+                .map_err(|_| internal_error())?;
+        }
+        let (mut body_writer, body_reader) = wasip3::wit_stream::new::<u8>();
+        let (trailers_writer, trailers_reader) = wit_future::new(|| Ok(None));
+        let (response, _transmission) = wasi::http::types::Response::new(
+            headers,
+            Some(body_reader),
+            trailers_reader,
+        );
+        drop(trailers_writer);
+        response
+            .set_status_code(status)
+            .map_err(|()| internal_error())?;
+        if head_only || body.is_empty() {
+            drop(body_writer);
+        } else {
+            wit_bindgen::spawn_local(async move {
+                let _ = body_writer.write_all(body.into_bytes()).await;
+            });
+        }
+        Ok(response)
     }
 
     export!(Component);
@@ -851,5 +1128,55 @@ mod tests {
         assert_eq!(value["name"], json!("Berlin"));
         assert_eq!(value["admin1_code"], Value::Null);
         assert_eq!(value["elevation"], Value::Null);
+    }
+
+    #[test]
+    fn parses_query_parameters() {
+        let params = parse_query("").unwrap();
+        assert!(!params.uniform);
+        assert_eq!(params.format, ResponseFormat::Json);
+        assert!(params.country_weights.is_none());
+
+        let params = parse_query(
+            "uniform=true&format=text&weights=%7B%22DE%22%3A3%2C%22CN%22%3A0%7D",
+        )
+        .unwrap();
+        assert!(params.uniform);
+        assert_eq!(params.format, ResponseFormat::Text);
+        let weights = params.country_weights.unwrap();
+        assert_eq!(weights.get("DE"), Some(&3.0));
+        assert_eq!(weights.get("CN"), Some(&0.0));
+
+        let params = parse_query("uniform&country-weights={DE:2}").unwrap();
+        assert!(params.uniform);
+        assert_eq!(params.country_weights.unwrap().get("DE"), Some(&2.0));
+    }
+
+    #[test]
+    fn rejects_invalid_query_parameters() {
+        assert!(parse_query("nope=1").is_err());
+        assert!(parse_query("uniform=maybe").is_err());
+        assert!(parse_query("format=xml").is_err());
+        assert!(parse_query(
+            "weights=%7B%22DE%22%3A3%7D&weights=%7B%22FR%22%3A1%7D"
+        )
+        .is_err());
+        assert!(parse_query("weights=%ZZ").is_err());
+    }
+
+    #[test]
+    fn decodes_percent_encoding() {
+        assert_eq!(percent_decode("hello+world").unwrap(), "hello world");
+        assert_eq!(
+            percent_decode("%7B%22DE%22%3A3%7D").unwrap(),
+            r#"{"DE":3}"#
+        );
+        assert!(percent_decode("%").is_err());
+        assert!(percent_decode("%2").is_err());
+    }
+
+    #[test]
+    fn formats_error_json() {
+        assert_eq!(error_json("bad request"), "{\"error\":\"bad request\"}\n");
     }
 }
