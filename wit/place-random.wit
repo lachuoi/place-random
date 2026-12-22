@@ -1,0 +1,34 @@
+package lachuoi:place-random@0.1.0;
+
+/// Reusable weighted random place selection interface.
+interface place {
+    /// A city row from the GeoNames cities15000 dataset.
+    record city {
+        geonameid: s64,
+        alternatenames: string,
+        asciiname: string,
+        country: string,
+        elevation: option<s64>,
+        fclass: string,
+        latitude: f64,
+        longitude: f64,
+        moddate: string,
+        name: string,
+        population: s64,
+        timezone: string,
+    }
+
+    /// Error returned when a city cannot be selected.
+    variant error {
+        failed(string),
+    }
+
+    /// Pick a city using population and optional HJSON weights.
+    get-random-place: async func() -> result<city, error>;
+}
+
+/// Exports both the reusable interface and the WASI p3 CLI command.
+world place-random {
+    include wasi:cli/command@0.3.0;
+    export place;
+}

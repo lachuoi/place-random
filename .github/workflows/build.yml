@@ -22,22 +22,7 @@ jobs:
           components: clippy, rustfmt
 
       - name: Install Wasm Rust target
-        run: rustup target add wasm32-wasip1
-
-      - name: Install spin
-        run: |
-          mkdir spin-install
-          cd spin-install
-          curl -fsSL https://developer.fermyon.com/downloads/install.sh | bash
-          sudo mv spin /usr/local/bin/
-
-      - name: Install spin-trigger-cron
-        run: spin plugins install --url https://github.com/fermyon/spin-trigger-cron/releases/download/canary/trigger-cron.json --yes
-
-      - name: Install cargo-component
-        uses: baptiste0928/cargo-install@v3
-        with:
-          crate: cargo-component
+        run: rustup target add wasm32-wasip3
 
       - name: Install Just
         uses: baptiste0928/cargo-install@v3
@@ -46,5 +31,3 @@ jobs:
       
       - name: Just
         run: just
-        env:
-          RUST_LOG: spin=trace

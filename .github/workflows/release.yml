@@ -24,19 +24,17 @@ jobs:
           components: clippy, rustfmt
 
       - name: Install Wasm Rust target
-        run: rustup target add wasm32-wasip1
+        run: rustup target add wasm32-wasip3
 
       - name: Install Just
         run: cargo install just
 
       - name: Just
         run: just
-        env:
-          RUST_LOG: spin=trace
 
       - name: generate checksums
         run: |
-          sha256sum target/wasm32-wasip1/release/place_random.wasm > checksums-${{ env.RELEASE_VERSION }}.txt
+          sha256sum target/wasm32-wasip3/release/place_random.wasm > checksums-${{ env.RELEASE_VERSION }}.txt
 
       - name: Create release
         uses: softprops/action-gh-release@v1
@@ -44,7 +42,7 @@ jobs:
           fail_on_unmatched_files: true
           generate_release_notes: true
           files: |
-            target/wasm32-wasip1/release/place_random.wasm
+            target/wasm32-wasip3/release/place_random.wasm
             checksums-${{ env.RELEASE_VERSION }}.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GH_PAT }}

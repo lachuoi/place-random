@@ -3,73 +3,125 @@
 [![Test](https://github.com/lachuoi/place-random/actions/workflows/build.yml/badge.svg)](https://github.com/lachuoi/place-random/actions/workflows/build.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
 
-A [Spin](https://www.fermyon.com/spin) HTTP component written in Rust that
-returns a randomly selected city from the GeoNames `cities15000` dataset.
-Cities are weighted by population and optional per-country and per-city
-multipliers loaded from an HJSON file.
+A WASI Preview 3 component written in Rust that selects a weighted random city
+from the GeoNames `cities15000` dataset.
 
-The intended public endpoint (from `Cargo.toml`) is
-`https://sky.seungjin.net/random-place`.
+The same component is both:
+
+* a **command-line app** exported through `wasi:cli/run@0.3.0`, runnable with
+  `wasmtime run`; and
+* a **reusable component interface** exported as
+  `lachuoi:place-random/place@0.1.0`, importable by other WASI p3 components
+  and composed with `wac plug`.
+
+It does not run an HTTP server.
 
 ## How it works
 
-1. A request to `/`, `/weighted`, or `/weighted/population` is routed to
-   `weighted_random_location`.
-2. The component downloads the weight file from GitHub and parses it with
-   `serde-hjson`.
-3. It looks up the `city-pop-pair` key in the Spin key-value store `mem`.
-   On a cache miss it:
-   1. Queries `cities15000` in the `geoname` libSQL/Turso database for rows
-      with `population >= base_population` (default `49999`).
-   2. Builds a list of `(geonameid, weighted_points)` entries from
-      population and the country/city multipliers.
-   3. Serializes that list as JSON and writes it to the KV store.
-4. It builds a `rand::distr::weighted::WeightedIndex` from the cached
-   weights, samples one entry, and loads the full city row by `geonameid`.
-5. It returns `200 OK` with `content-type: application/json` and a
-   pretty-printed JSON array containing that one city object.
+1. A CLI invocation or a call to `get-random-place` reads configuration from
+   WASI environment variables.
+2. On a cache miss, the component fetches the weight file over WASI HTTP and
+   parses it with `serde-hjson`.
+3. It queries the Turso/libSQL database `geoname` through the Turso HTTP
+   `/v2/pipeline` API for rows in `cities15000` with
+   `population >= base_population` (default `49999`).
+4. It builds a list of `(geonameid, weighted_points)` entries and caches it
+   in memory for the current component instance.
+5. It samples an entry with `rand::distr::weighted::WeightedIndex`, then loads
+   the full city row by `geonameid`.
+6. It returns a typed `city` record (CLI or component callers).
 
-## API
+## CLI
 
-### Routes
+Run the component directly with Wasmtime:
 
-| Method | Route | Handler | Notes |
-| :--- | :--- | :--- | :--- |
-| `GET` | `/` | `weighted_random_location` | Default weighted random city. |
-| `GET` | `/weighted` | `weighted_random_location` | Alias of `/`. |
-| `GET` | `/weighted/population` | `weighted_random_location` | Alias of `/`. |
-
-`raw_random_location` exists in `src/lib.rs` but is marked
-`#[allow(dead_code)]` and is not registered on the router. It selects a city
-with `WHERE population >= 50000 ORDER BY RANDOM() LIMIT 1`.
-
-### Example response
-
-The response body is a JSON array with one object (values below are
-illustrative):
-
-```json
-[
-  {
-    "geonameid": 1835848,
-    "alternatenames": "Seoul,Soul,Sŏul,서울",
-    "asciiname": "Seoul",
-    "country": "KR",
-    "elevation": 38,
-    "fclass": "P",
-    "latitude": 37.566,
-    "longitude": 126.9784,
-    "moddate": "2024-08-16",
-    "name": "Seoul",
-    "population": 10349312,
-    "timezone": "Asia/Seoul"
-  }
-]
+```bash
+just run
 ```
 
-### Response fields
+Examples:
 
-The columns come directly from the `cities15000` table:
+```bash
+just run                 # Seoul (KR) - population 10349312, 37.566, 126.978
+just run --json          # pretty-printed JSON
+just run --help
+just run --version
+```
+
+The CLI options are:
+
+| Option | Description |
+| :--- | :--- |
+| `--json` | Print the city as pretty-printed JSON. |
+| `-h`, `--help` | Show help. |
+| `-V`, `--version` | Show the crate version. |
+
+The manual equivalent of `just run` is:
+
+```bash
+wasmtime run -S p3 -S http -S inherit-network=y \
+  -S allow-ip-name-lookup=y -S inherit-env=y \
+  target/wasm32-wasip3/release/place_random.wasm
+```
+
+## Reusable component interface
+
+The WIT interface is defined in `wit/place-random.wit`:
+
+```wit
+package lachuoi:place-random@0.1.0;
+
+interface place {
+    record city {
+        geonameid: s64,
+        alternatenames: string,
+        asciiname: string,
+        country: string,
+        elevation: option<s64>,
+        fclass: string,
+        latitude: f64,
+        longitude: f64,
+        moddate: string,
+        name: string,
+        population: s64,
+        timezone: string,
+    }
+
+    variant error {
+        failed(string),
+    }
+
+    get-random-place: async func() -> result<city, error>;
+}
+```
+
+Another component can import it by adding the WIT file to its `wit/deps/`
+directory and importing:
+
+```wit
+package my:app@0.1.0;
+
+world my-app {
+    import lachuoi:place-random/place@0.1.0;
+    export wasi:cli/run@0.3.0;
+}
+```
+
+After building both components, compose them with `wac`:
+
+```bash
+wac plug target/wasm32-wasip3/release/my_app.wasm \
+  --plug target/wasm32-wasip3/release/place_random.wasm \
+  -o composed.wasm
+```
+
+The composed component still imports `wasi:http/client@0.3.0` from the host,
+so run it with the same `-S http -S inherit-network=y
+-S allow-ip-name-lookup=y -S inherit-env=y` flags.
+
+## Response fields
+
+The `city` record maps directly to columns from the `cities15000` table:
 
 | Field | Description |
 | :--- | :--- |
@@ -77,7 +129,7 @@ The columns come directly from the `cities15000` table:
 | `alternatenames` | Comma-separated alternate names. |
 | `asciiname` | ASCII name; also used for city weight matching. |
 | `country` | ISO 3166-1 alpha-2 country code; also used for country weight matching. |
-| `elevation` | Elevation in meters (may be `null`). |
+| `elevation` | Elevation in meters (may be `none`). |
 | `fclass` | GeoNames feature class (`P` for populated place). |
 | `latitude`, `longitude` | Coordinates. |
 | `moddate` | Last modification date from the GeoNames dump. |
@@ -85,17 +137,38 @@ The columns come directly from the `cities15000` table:
 | `population` | Population. |
 | `timezone` | IANA time zone name. |
 
-Blob values are converted to `null`; other SQLite types map to the
-corresponding JSON number, string, or `null` values.
+`--json` outputs an object with the same field names:
 
-## Weighting
+```json
+{
+  "alternatenames": "Seoul,Soul,Sŏul,서울",
+  "asciiname": "Seoul",
+  "country": "KR",
+  "elevation": 38,
+  "fclass": "P",
+  "geonameid": 1835848,
+  "latitude": 37.566,
+  "longitude": 126.9784,
+  "moddate": "2024-08-16",
+  "name": "Seoul",
+  "population": 10349312,
+  "timezone": "Asia/Seoul"
+}
+```
 
-Weights are read from:
+## Configuration
 
-<https://raw.githubusercontent.com/seungjin/lachuoi/refs/heads/main/assets/random-place-wegith.hjson>
+The component reads configuration from WASI environment variables. When running
+with `wasmtime`, enable `-S inherit-env=y` or pass variables with `--env`.
 
-(The `wegith` spelling is the upstream filename.) HJSON supports comments
-and unquoted keys. The shape expected by the code is:
+| Variable | Required | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `TURSO_AUTH_TOKEN` | Yes | — | Bearer token for the Turso database. |
+| `TURSO_DATABASE_URL` | No | `https://geoname-seungjin.turso.io` | Turso database URL. `libsql://` is normalized to `https://`, and `/v2/pipeline` is appended if absent. |
+| `WEIGHT_URL` | No | `https://raw.githubusercontent.com/seungjin/lachuoi/refs/heads/main/assets/random-place-wegith.hjson` | HJSON weight file URL. |
+| `WEIGHT_HJSON` | No | — | Inline HJSON weight content; when set, `WEIGHT_URL` is not fetched. |
+
+The weight HJSON shape:
 
 ```hjson
 {
@@ -112,24 +185,96 @@ and unquoted keys. The shape expected by the code is:
 }
 ```
 
-Selection semantics in `weighted_random_location`:
+Selection semantics:
 
-* `base_population` sets the minimum population for candidates. If omitted,
-  it defaults to `49999`.
+* `base_population` sets the minimum population for candidates. If omitted, it
+  defaults to `49999`.
 * For each candidate row, the `country` object is checked against the row's
   `country` code. A match appends `population * factor`. If `country` is
   absent or not an object, the row is appended unweighted.
 * The `city` object is checked independently against the row's `asciiname`.
-  A match appends `population * factor`. If `city` is absent or not an
-  object, the row is appended unweighted.
-* Because both blocks append independently, a city that matches both a
-  country and a city entry is added to the pool twice.
+  A match appends `population * factor`. If `city` is absent or not an object,
+  the row is appended unweighted.
+* Because both blocks append independently, a city that matches both a country
+  and a city entry is added to the pool twice.
 * A factor of `0` gives the entry zero weight, effectively excluding it.
-* The resulting list is cached under `city-pop-pair`. Changing the HJSON does
-  not change the cached weights until that KV key is removed, even though the
-  HJSON itself is downloaded on every request.
 
-## Data sources and runtime dependencies
+The weighted candidate list is cached in memory per component instance.
+Changing the weight file does not change cached weights until the process is
+restarted (or a composed host creates a new instance).
+
+## Development
+
+### Prerequisites
+
+* Rust with the `wasm32-wasip3` target.
+* [Wasmtime](https://wasmtime.dev/) with WASI Preview 3 support (tested with
+  Wasmtime 48).
+* [just](https://github.com/casey/just).
+* [wac](https://github.com/bytecodealliance/wac) for composing with callers.
+
+### Build
+
+```bash
+rustup target add wasm32-wasip3
+just build
+```
+
+The artifact is written to:
+
+```text
+target/wasm32-wasip3/release/place_random.wasm
+```
+
+`.cargo/config.toml` selects `wasm32-wasip3` as the default target.
+
+### Run
+
+Copy `env.sample` to `.env` (or create `../../.env`) and set at least:
+
+```bash
+cp env.sample .env
+```
+
+Then edit `.env` and set `TURSO_AUTH_TOKEN` to your Turso token.
+
+Then run:
+
+```bash
+just run
+just run --json
+```
+
+`just run` loads `.env` / `../../.env`, builds the component, and executes it
+with `wasmtime run`.
+
+### Test and lint
+
+```bash
+just test        # clippy + rustfmt check + host-side unit tests
+just test-unit   # unit tests only, on the host target
+just lint        # clippy + rustfmt check
+```
+
+### `just` recipes
+
+| Recipe | What it does |
+| :--- | :--- |
+| `just` | Default: runs `just test`, then `cargo build --release`. |
+| `just build` | Builds the release WASIp3 component. |
+| `just run [args]` | Loads `.env` / `../../.env`, builds, and runs the CLI with `wasmtime run`. |
+| `just test` | Runs `just lint` and `just test-unit`. |
+| `just lint` | Runs `cargo clippy --all-features -- -D warnings` and `cargo fmt -- --check`. |
+| `just test-unit` | Runs `cargo test` against the host target. |
+| `just release` | Reads `version` from `Cargo.toml`, creates tag `v<version>`, and pushes it. |
+
+### CI and release
+
+* `.github/workflows/build.yml` runs on pushes and pull requests to `main`.
+* `.github/workflows/release.yml` runs on `v*` tags and publishes
+  `target/wasm32-wasip3/release/place_random.wasm` with a SHA-256 checksum.
+
+## Data sources
 
 ### GeoNames data
 
@@ -137,147 +282,47 @@ The database table is expected to be imported from the GeoNames dump:
 
 <https://download.geonames.org/export/dump/>
 
-In particular, the queries use the `cities15000` table and the columns
-`geonameid`, `population`, `country`, `asciiname`, `alternatenames`,
-`elevation`, `fclass`, `latitude`, `longitude`, `moddate`, `name`, and
-`timezone`. GeoNames data is published under CC BY 4.0.
+The queries use `cities15000` and the columns `geonameid`, `population`,
+`country`, `asciiname`, `alternatenames`, `elevation`, `fclass`, `latitude`,
+`longitude`, `moddate`, `name`, and `timezone`. GeoNames data is published
+under CC BY 4.0.
 
-### libSQL/Turso database (`geoname`)
+### Turso/libSQL database
 
-`Connection::open("geoname")` resolves to a Spin SQLite/libSQL configuration
-named `geoname`. `spin.toml` allows outbound access to
-`https://geoname-seungjin.turso.io`. The runtime config must provide the URL
-and auth token, for example:
-
-```toml
-[sqlite_database.geoname]
-type = "libsql"
-url = "https://geoname-seungjin.turso.io"
-token = "<TURSO_AUTH_TOKEN>"
-```
-
-### Key-value cache (`mem`)
-
-The component uses `Store::open("mem")` with the single key
-`city-pop-pair`. Its value is a JSON array of `[geonameid, weight]` pairs.
-There is no TTL or invalidation logic in the component.
-
-```toml
-[key_value_store.mem]
-type = "spin"
-path = ".spin/mem.db"
-```
-
-### Outbound hosts and manifest permissions
-
-The component makes outbound requests to two hosts:
-
-* `https://geoname-seungjin.turso.io` — libSQL database.
-* `https://raw.githubusercontent.com` — weight HJSON.
-
-In Spin 3.x, a component must also explicitly declare the KV store and
-database labels it uses. The checked-in `spin.toml` currently declares only
-`allowed_outbound_hosts = ["https://geoname-seungjin.turso.io"]` and does not
-declare `key_value_stores` or `sqlite_databases`. A working manifest needs
-the equivalent of:
-
-```toml
-[component.place-random]
-source = "place_random.wasm"
-allowed_outbound_hosts = [
-  "https://geoname-seungjin.turso.io",
-  "https://raw.githubusercontent.com",
-]
-key_value_stores = ["mem"]
-sqlite_databases = ["geoname"]
-```
-
-## Development
-
-### Prerequisites
-
-* Rust with the `wasm32-wasip1` target. The build command in `spin.toml`
-  uses `-Z unstable-options`, so `spin build` / `spin up --build` requires
-  a nightly toolchain.
-* [Spin](https://www.fermyon.com/spin) 3.x.
-* [just](https://github.com/casey/just).
-* A runtime config file defining the `mem` KV store and `geoname` libSQL
-  database.
-
-`.cargo/config.toml` sets `wasm32-wasip1` as the default build target;
-`just test-unit` overrides it with the host target for unit tests.
-
-### `just` recipes
-
-| Recipe | What it does |
-| :--- | :--- |
-| `just` | Default: runs `just test`, then `cargo build --release`. |
-| `just test` | Runs `just lint` and `just test-unit`. |
-| `just lint` | Runs `cargo clippy --all-features -- -D warnings` and `cargo fmt -- --check`. |
-| `just test-unit` | Runs `cargo test` against the host target (the crate currently has no `#[test]` cases). |
-| `just release` | Reads `version` from `spin.toml`, creates tag `v<version>`, and pushes it. |
-| `just up` | Loads `../../.env` and runs `spin up --build --runtime-config-file ../../runtime-config.dev.toml`. |
-
-`just up` assumes files two directories above this repository (for example,
-`runtime-config.dev.toml` and `.env` in the parent workspace); neither file
-is committed here.
-
-### CI and release
-
-* `.github/workflows/build.yml` runs on pushes and pull requests to `main`.
-  It installs Rust, the `wasm32-wasip1` target, Spin, `spin-trigger-cron`,
-  `cargo-component`, and `just`, then runs `just` with
-  `RUST_LOG=spin=trace`. Only the `just` binary is actually used by that
-  command.
-* `.github/workflows/release.yml` runs on `v*` tags. It runs `just`, writes
-  `checksums-<tag>.txt` for `target/wasm32-wasip1/release/place_random.wasm`,
-  and publishes the WASM file plus checksum to a GitHub release.
-
-The manifest's build command writes the artifact to the repository root
-(`--artifact-dir .`), producing `place_random.wasm` for `spin.toml`'s
-`source` field. `just` builds to
-`target/wasm32-wasip1/release/place_random.wasm`, which is the path used by
-the release workflow.
+The component calls the Turso Hrana HTTP endpoint at
+`<TURSO_DATABASE_URL>/v2/pipeline` with `Authorization: Bearer
+<TURSO_AUTH_TOKEN>`. Outbound requests go to `geoname-seungjin.turso.io` and
+the configured weight URL host (`raw.githubusercontent.com` by default).
 
 ## Project layout
 
 | Path | Purpose |
 | :--- | :--- |
-| `src/lib.rs` | Entire component: router, weighting, SQL queries, JSON conversion. |
-| `Cargo.toml`, `Cargo.lock` | Rust package metadata and pinned dependencies (`spin-sdk` 3.1.1 in the lockfile). |
-| `spin.toml` | Spin manifest: HTTP trigger, component source, outbound host, build command. |
-| `justfile` | Local and CI task runner recipes. |
-| `.cargo/config.toml` | Default WASM target and git-over-CLI fetching. |
-| `.rustfmt.toml` | Formatting (`max_width = 80`). |
+| `src/lib.rs` | Core selection logic, CLI, custom interface export, and tests. |
+| `src/wasi_http.rs` | Outgoing HTTP helper built on `wasi:http/client@0.3.0`. |
+| `src/turso.rs` | Minimal Turso `/v2/pipeline` client and Hrana value parser. |
+| `wit/place-random.wit` | Custom `lachuoi:place-random/place@0.1.0` interface and CLI world. |
+| `wit/deps/` | Vendored WASI `0.3.0` WIT definitions. |
+| `Cargo.toml`, `Cargo.lock` | Rust package metadata and pinned dependencies. |
+| `.cargo/config.toml` | Default target (`wasm32-wasip3`) and git-over-CLI fetching. |
+| `justfile` | Build, test, run, and release recipes. |
 | `.github/workflows/` | Build/test and tag-release workflows. |
-| `test.hurl` | Empty placeholder for Hurl API tests. |
 | `LICENSE` | GNU Affero General Public License v3.0. |
 
 ## Known issues and operational notes
 
-* The weight HJSON is fetched before the cache lookup on every request, even
-  on cache hits, and HTTP status is not checked. Network or parse failures
-  hit `unwrap()` and fail the request.
-* `https://raw.githubusercontent.com` is not listed in
-  `allowed_outbound_hosts`, and the referenced `assets/` file is absent from
-  the current `lachuoi` checkout (removed in lachuoi commit `006aa20`); the
-  weight URL must be restored or repointed for requests to succeed.
-* `spin.toml` is missing `key_value_stores = ["mem"]` and
-  `sqlite_databases = ["geoname"]` declarations required by Spin 3.x.
-* Cache entries never expire and have no invalidation path; delete the
-  `city-pop-pair` key after changing the weight file.
-* A city matching both country and city weight maps is inserted twice.
-* Most error paths use `unwrap()`, producing panics rather than structured
-  error responses.
-* There are no automated tests, and `test.hurl` is empty.
-* Version `0.0.1` is duplicated in `Cargo.toml` and `spin.toml` and must be
-  kept in sync manually; `just release` reads only `spin.toml`.
-* The workflows use older actions (`actions/checkout@v2`,
-  `actions-rs/toolchain@v1`) and install Spin tooling that the current
-  `just` recipes do not invoke.
+* The default weight URL points to an asset removed from the `lachuoi` checkout
+  (commit `006aa20`). Restore the asset, point `WEIGHT_URL` at a valid file, or
+  supply `WEIGHT_HJSON`.
+* The in-memory cache has no TTL or invalidation path; restart the process to
+  clear it.
+* A city matching both country and city weight maps is inserted twice,
+  preserving the original weighting behavior.
+* There are no end-to-end tests in the repository; the CLI and composition
+  paths were smoke-tested locally with a mock Turso endpoint.
+* The CI workflows still use older GitHub Actions versions.
 
 ## License
 
 This project is licensed under the GNU Affero General Public License,
 version 3.0. See [LICENSE](LICENSE).
-
