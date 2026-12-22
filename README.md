@@ -291,13 +291,25 @@ just lint        # clippy + rustfmt check
 | `just test` | Runs `just lint` and `just test-unit`. |
 | `just lint` | Runs `cargo clippy --all-features -- -D warnings` and `cargo fmt -- --check`. |
 | `just test-unit` | Runs `cargo test` against the host target. |
-| `just release` | Reads `version` from `Cargo.toml`, creates tag `v<version>`, and pushes it. |
+| `just release [version]` | Optionally updates the crate version, runs tests and builds the WASM, commits the version bump, then creates and pushes tag `v<version>` to trigger the GitHub release workflow. |
 
 ### CI and release
 
 * `.github/workflows/build.yml` runs on pushes and pull requests to `main`.
 * `.github/workflows/release.yml` runs on `v*` tags and publishes
   `target/wasm32-wasip3/release/place_random.wasm` with a SHA-256 checksum.
+
+To cut a release:
+
+```bash
+just release 0.0.2
+```
+
+This updates `Cargo.toml` and `Cargo.lock`, verifies the build, commits the
+version bump, creates tag `v0.0.2`, and pushes the branch and tag. The tag push
+triggers GitHub Actions to build and upload the WASM and checksum to the GitHub
+release. Running `just release` without a version tags the version already in
+`Cargo.toml`.
 
 ## Data source and licensing
 
@@ -378,8 +390,6 @@ file.
   restart the process to reparse it.
 * There are no end-to-end tests in the repository; the CLI and composition
   paths should be smoke-tested with Wasmtime after dependency updates.
-* The CI workflows still use older GitHub Actions versions.
-
 ## License
 
 This project is licensed under the GNU Affero General Public License,

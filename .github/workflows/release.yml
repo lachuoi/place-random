@@ -6,44 +6,43 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: write
+
 jobs:
   assets:
     name: Build and release assets
-    runs-on: "ubuntu-latest"
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-      - name: set the release version (tag)
-        run: echo "RELEASE_VERSION=${GITHUB_REF/refs\/tags\//}" >> $GITHUB_ENV
-
-      - name: Install latest Rust stable toolchain
-        uses: actions-rs/toolchain@v1
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
-          default: true
+          targets: wasm32-wasip3
           components: clippy, rustfmt
 
-      - name: Install Wasm Rust target
-        run: rustup target add wasm32-wasip3
-
       - name: Install Just
-        run: cargo install just
+        uses: baptiste0928/cargo-install@v3
+        with:
+          crate: just
 
-      - name: Just
+      - name: Run tests and build WASM
         run: just
 
-      - name: generate checksums
+      - name: Generate checksums
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
         run: |
-          sha256sum target/wasm32-wasip3/release/place_random.wasm > checksums-${{ env.RELEASE_VERSION }}.txt
+          sha256sum target/wasm32-wasip3/release/place_random.wasm > "checksums-${RELEASE_VERSION}.txt"
 
-      - name: Create release
-        uses: softprops/action-gh-release@v1
+      - name: Create release and upload WASM
+        uses: softprops/action-gh-release@v3
         with:
           fail_on_unmatched_files: true
           generate_release_notes: true
           files: |
             target/wasm32-wasip3/release/place_random.wasm
-            checksums-${{ env.RELEASE_VERSION }}.txt
-        env:
-          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
+            checksums-${{ github.ref_name }}.txt
 
