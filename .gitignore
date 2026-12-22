@@ -1,2 +1,3 @@
 target/
 .env
+ref/GeoLite2-City-Locations-en.csv
